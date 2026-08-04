@@ -224,4 +224,78 @@ static inline void k3_tok_load(Tok *T, const char *files_dir)
             nrank, maxrank, T->nsp, T->kimi, T->rankbpe);
 }
 
+/* ------------------------------------------------- chat-template extension ---- */
+/* Additions for src/chat/k3_chat.c, all additive: nothing above this comment changed,
+ * and tok_encode/tok_decode/tok_id_of keep their exact behaviour. Three needs drive
+ * these helpers:
+ *
+ *   1. The XTML structural ids ([open], [sep], ...) must be resolved by CONTENT
+ *      STRING from the added-token block k3_tok_load() already reads. tok_id_of()
+ *      does that but takes a mutable Tok; the chat API is const-correct.
+ *
+ *   2. Body text must be encoded WITHOUT the added-token scan. tok_encode() splits
+ *      the input on every added token it finds IN the text, which means a user who
+ *      types the literal string "[open]" would inject a structural token and forge
+ *      element boundaries. The template's whole safety argument is that structure
+ *      is carried by tokens ordinary text cannot produce, so the chat encoder must
+ *      go straight to the pre-tokenizer.
+ *
+ *   3. The streaming parser decodes ONE id at a time. tok_decode() handles that
+ *      already (it is a per-id loop), but the call site reads better with a
+ *      single-id wrapper, and the const cast lives in one place.
+ *
+ * The const casts are sound: encode/decode only READ the Tok (hash lookups and
+ * table walks); nothing below mutates it. */
+
+/* Id of an added token with exactly this content, or -1. Linear scan: nsp is a few
+ * hundred at most and this runs once per template build, not per token. */
+static inline int k3_tok_special_id(const Tok *T, const char *content)
+{
+    for (int i = 0; i < T->nsp; i++)
+        if (!strcmp(T->sp[i].str, content)) return T->sp[i].id;
+    return -1;
+}
+
+/* Encode text with NO added-token matching: pre-tokenizer + BPE only, so the result
+ * can never contain a special id (helper need #2 above).
+ *
+ * Returns the TOTAL id count, which may exceed cap; at most cap ids are written to
+ * out. tok.h's emitters stop counting once the caller buffer is full, so an exact
+ * total requires a buffer that cannot overflow. Every emitted token covers at least
+ * one input byte (byte-level BPE has no empty symbols), so `len` ids always suffice
+ * and a bounded scratch gives the true count. Returns -1 only on OOM. */
+static inline int k3_tok_encode_text(const Tok *T, const char *text, int len,
+                                     int *out, int cap)
+{
+    Tok *t = (Tok *)(const void *)T;               /* read-only use, see above */
+    const unsigned char *p = (const unsigned char *)text;
+    if (len <= 0) return 0;
+
+    int *dst = out, freeit = 0;
+    if (cap < len) {                          /* out may truncate: count in scratch */
+        dst = (int *)malloc((size_t)len * sizeof(int));
+        if (!dst) return -1;
+        freeit = 1;
+    }
+    int no = 0;
+    if (t->kimi)       pretok_chunk_kimi(t, p, 0, len, dst, &no, len);
+    else if (t->o200k) pretok_chunk_o200k(t, p, 0, len, dst, &no, len);
+    else               pretok_chunk(t, p, 0, len, dst, &no, len);
+    if (freeit) {
+        int nw = no < cap ? no : cap;
+        for (int i = 0; i < nw; i++) out[i] = dst[i];
+        free(dst);
+    }
+    return no;
+}
+
+/* Decode a single id to raw bytes (added tokens decode to their literal content).
+ * Returns the byte count written, 0 for an unknown id. NOT NUL-terminated unless
+ * there is room, exactly like tok_decode; callers track the length. */
+static inline int k3_tok_decode_id(const Tok *T, int id, char *out, int cap)
+{
+    Tok *t = (Tok *)(const void *)T;               /* read-only use, see above */
+    return tok_decode(t, &id, 1, out, cap);
+}
+
 #endif /* K3_TOK_H */

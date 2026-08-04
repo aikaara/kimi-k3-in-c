@@ -26,8 +26,10 @@ endif()
 # the build machine. Off by default so a packaged build is portable.
 option(K3_NATIVE_ARCH "Optimise for the building CPU (-march=native)" OFF)
 option(K3_SANITIZE    "Build with ASan + UBSan"                        OFF)
+option(K3_CUDA        "Build the CUDA GPU backend (A100 sm_80, L40S sm_89)" OFF)
 
 find_package(OpenMP)
+find_package(Threads REQUIRED)
 
 add_library(k3_flags INTERFACE)
 target_compile_options(k3_flags INTERFACE
@@ -54,13 +56,24 @@ if(K3_SANITIZE)
 endif()
 
 # --------------------------------------------------------------------------- engine --
+# The GPU backend is either the CUDA translation unit or a stub that answers "not
+# compiled"; exactly one is linked, matching the Makefile's GPU_SRC swap.
+if(K3_CUDA)
+  enable_language(CUDA)
+  set(K3_GPU_SRC src/gpu/k3_gpu.cu)
+else()
+  set(K3_GPU_SRC src/gpu/k3_gpu_stub.c)
+endif()
+
 add_library(k3 STATIC
   src/core/k3_ops.c
   src/io/k3_st.c
   src/io/k3_load.c
   src/io/k3_trunk.c
   src/cache/k3_cache.c
-  src/model/k3_bind.c)
+  src/model/k3_bind.c
+  src/engine/k3_engine.c
+  ${K3_GPU_SRC})
 
 target_include_directories(k3 PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -70,17 +83,44 @@ target_include_directories(k3 PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/io
   ${CMAKE_CURRENT_SOURCE_DIR}/src/cache
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/tokenizer)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/tokenizer
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/chat
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/vision
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/server)
 
 target_link_libraries(k3 PUBLIC k3_flags m)
 if(OpenMP_C_FOUND)
   target_link_libraries(k3 PUBLIC OpenMP::OpenMP_C)
 endif()
+if(K3_CUDA)
+  target_compile_definitions(k3 PUBLIC K3_USE_CUDA)
+  set_target_properties(k3 PROPERTIES CUDA_ARCHITECTURES "80;89")
+  target_link_libraries(k3 PUBLIC cudart)
+endif()
+
+# The XTML chat template and the MoonViT-V2 vision tower: part of the serving surface
+# but also usable standalone, so they build into the engine library.
+add_library(k3_serving STATIC
+  src/chat/k3_chat.c
+  src/vision/k3_vit.c
+  src/vision/k3_vit_bind.c)
+target_link_libraries(k3_serving PUBLIC k3)
 
 # ------------------------------------------------------------------------------ cli --
 add_executable(k3_cli src/cli/k3_run.c)
 set_target_properties(k3_cli PROPERTIES OUTPUT_NAME k3)
 target_link_libraries(k3_cli PRIVATE k3)
+
+# --------------------------------------------------------------------------- server --
+add_executable(k3_serve
+  src/server/k3_serve.c
+  src/server/k3_backend_engine.c
+  src/server/k3_http.c
+  src/server/k3_api.c
+  src/server/k3_img.c)
+target_link_libraries(k3_serve PRIVATE k3_serving Threads::Threads)
 
 # ---------------------------------------------------------------------------- tests --
 # Every test below runs WITHOUT model weights. The checkpoint is 1.56 TB; if correctness
@@ -100,6 +140,15 @@ k3_add_test(test_tok    tests/unit/test_tok.c)
 k3_add_test(scale_test  tests/unit/scale_test.c)
 k3_add_test(k3_model    tests/unit/k3_model.c)
 
+# Chat, vision and server link the serving library rather than the bare engine.
+add_executable(test_chat tests/unit/test_chat.c)
+target_link_libraries(test_chat PRIVATE k3_serving)
+add_executable(test_vit tests/unit/test_vit.c)
+target_link_libraries(test_vit PRIVATE k3_serving)
+add_executable(test_server tests/unit/test_server.c
+  src/server/k3_http.c src/server/k3_api.c src/server/k3_img.c)
+target_link_libraries(test_server PRIVATE k3_serving Threads::Threads)
+
 set(FIX ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)
 
 # Every test the Makefile's `test` target runs is registered here too. The two build
@@ -112,6 +161,9 @@ add_test(NAME scale      COMMAND scale_test)
 add_test(NAME oracle     COMMAND k3_model   ${FIX})
 add_test(NAME safetensors COMMAND test_st   ${FIX}/st ${CMAKE_CURRENT_BINARY_DIR}/idx.json
          plain.f32.2d plain.bf16.1d tricky.f16.1d packed.u8.2d scalar.f32 second.shard.f32)
+add_test(NAME chat       COMMAND test_chat   ${FIX}/chat)
+add_test(NAME vision     COMMAND test_vit    ${FIX}/vit)
+add_test(NAME server     COMMAND test_server ${FIX}/chat)
 
 # The tokenizer test needs the released vocabulary, which is not in this repository.
 # Registered so `ctest` reports it as skipped rather than omitting it silently; point

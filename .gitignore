@@ -59,3 +59,6 @@ venv/
 # confusing one to debug.
 !tests/fixtures/
 !tests/fixtures/**
+
+# Claude Code local worktrees and session state
+.claude/

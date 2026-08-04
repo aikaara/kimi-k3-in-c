@@ -1,0 +1,29 @@
+{
+ "vision_config": {
+  "model_type": "moonvit",
+  "depth": 2,
+  "hidden_size": 32,
+  "num_attention_heads": 2,
+  "intermediate_size": 64,
+  "patch_size": 14,
+  "merge_kernel_size": [
+   2,
+   2
+  ],
+  "projector_hidden_size": 96,
+  "projector_output_size": 48,
+  "max_side": 3584,
+  "rms_norm_eps": 1e-05,
+  "image_mean": [
+   0.48145466,
+   0.4578275,
+   0.40821073
+  ],
+  "image_std": [
+   0.26862954,
+   0.26130258,
+   0.27577711
+  ],
+  "init_pos_emb_size": 4
+ }
+}

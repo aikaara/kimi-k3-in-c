@@ -27,7 +27,9 @@ MODIFICATIONS
              Han excluded from the letter classes) and the `rankbpe` flag, which selects
              tiktoken's lowest-concatenated-id merge rule for vocabularies that ship no
              merges list. Both are required by the Kimi K3 tokenizer and neither changes
-             behaviour when unset. Comments were translated to English and the file
+             behaviour when unset. The Tok typedef was given a struct tag (`struct Tok`)
+             so public headers can forward-declare it without including the tokenizer.
+             Comments were translated to English and the file
              header rewritten to describe the file generically rather than by the model
              it was originally written for.
 

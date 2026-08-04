@@ -44,7 +44,7 @@
 #define K3_SLOT_EMPTY     (-1)
 #define K3_SLOT_INFLIGHT  (-2)
 
-typedef struct {
+typedef struct K3Cache {          /* tagged so k3_engine.h can forward-declare */
     K3ExpertSrc  src;             /* MUST be first: pass &cache->src to K3MoeW */
 
     const K3St  *st;

@@ -165,6 +165,16 @@ static inline int k3_cfg_load(K3Cfg *c, int *fa, int fa_max, jval *root, const c
     c->situ_b1 = k3cfg_f(&s, "activation_situ_beta",        "situ_beta");
     c->situ_b2 = k3cfg_f(&s, "activation_situ_linear_beta", "situ_linear_beta");
 
+    /* OPTIONAL, the one deliberate exception to the no-defaults rule:
+     * max_position_embeddings is a serving ceiling, not an architecture parameter, so
+     * an absent value cannot make the loaded model a different model. 0 means "the
+     * config does not say"; the engine then applies its own conservative ceiling. Read
+     * via k3cfg_find directly so a miss is NOT recorded as a missing required field. */
+    {
+        jval *v = k3cfg_find(&s, "max_position_embeddings", NULL);
+        c->max_pos = (v && v->t == J_NUM) ? (int)v->num : 0;
+    }
+
     /* Layer map. Released: text_config.linear_attn_config.full_attn_layers.
      * Fixture: full_attn_layers at top level. */
     jval *fal = k3cfg_find(&s, "full_attn_layers", NULL);

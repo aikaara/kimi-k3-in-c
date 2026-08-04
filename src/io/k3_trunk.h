@@ -65,7 +65,7 @@ typedef struct {
     int      nt;
 } K3TrunkLayer;
 
-typedef struct {
+typedef struct K3Trunk {        /* tagged so k3_engine.h can forward-declare */
     int          fd;
     int          direct;        /* 1 when the file was opened O_DIRECT */
     int          n_layers;

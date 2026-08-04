@@ -1,0 +1,27 @@
+{
+ "text_config": {
+  "hidden_size": 48
+ },
+ "vision_config": {
+  "model_type": "moonvit",
+  "num_hidden_layers": 2,
+  "embed_dim": 32,
+  "num_heads": 2,
+  "mlp_dim": 64,
+  "patch": 14,
+  "spatial_merge_size": 2,
+  "projector_intermediate_size": 96,
+  "max_image_size": 3584,
+  "layer_norm_eps": 1e-05,
+  "mean": [
+   0.48145466,
+   0.4578275,
+   0.40821073
+  ],
+  "std": [
+   0.26862954,
+   0.26130258,
+   0.27577711
+  ]
+ }
+}

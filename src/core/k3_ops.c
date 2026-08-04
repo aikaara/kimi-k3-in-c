@@ -371,6 +371,164 @@ void k3_mla(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
     k3_mla_cached(out, x, w, c, T, scratch, NULL, NULL, 0, 0);
 }
 
+/* ------------------------------------------------- Gated MLA, latent cache ---- */
+/* One row of a tagged (bf16 or fp32) matrix, for the absorbed kv_b walks below.
+ * Returns the row as untyped bytes; the element accessors widen on read. */
+static inline const void *mla_row_(const void *W, int wdt, size_t row, size_t in)
+{
+    return (const unsigned char *)W + row * in * k3_wsz(wdt);
+}
+static inline float mla_at_(const void *row, int wdt, size_t i)
+{
+    return wdt == K3_WBF16 ? k3_bf16f(((const uint16_t *)row)[i])
+                           : ((const float *)row)[i];
+}
+
+/* See k3.h for the derivation. The cache stores the NORMED latent, i.e. exactly the
+ * vector kv_b multiplies in the expanded path, so absorption changes only WHERE the
+ * expansion happens, never what is expanded.
+ *
+ * Scratch layout mirrors k3_mla_cached: every region is DISJOINT and must stay so.
+ * Size with k3_mla_scratch_latent(); do not compute it by hand. */
+void k3_mla_latent(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
+                   int T, float *scratch, float *latc, float *ropec,
+                   int cached, int cap)
+{
+    const int E  = c->hidden, H = c->n_heads;
+    const int qn = c->qk_nope, qr = c->qk_rope, vh = c->v_head;
+    const int qh = qn + qr;
+    const int kl = c->kv_lora;
+    const int kvw = kl + qr;                      /* kv_a output width          */
+    const int kvd = qn + vh;                      /* kv_b PER-HEAD output width */
+    const float scale = 1.0f / sqrtf((float)qh);  /* over qh, exactly as cached */
+    const int last = cached + T - 1;
+    if (!latc || !ropec) {
+        fprintf(stderr, "k3_mla_latent: the latent cache is not optional\n");
+        return;
+    }
+    if (last >= cap) {
+        fprintf(stderr, "k3_mla_latent: position %d exceeds cache capacity %d\n",
+                last, cap);
+        return;
+    }
+
+    float *q    = scratch;                        /* [T][H][qh]                  */
+    float *ct   = q    + (size_t)T * H * qh;      /* [kvw] transient, one token  */
+    float *ql   = ct   + (size_t)kvw;             /* [q_lora]                    */
+    float *qt   = ql   + (size_t)c->q_lora;       /* [kl] absorbed query         */
+    float *ot   = qt   + (size_t)kl;              /* [kl] latent-space output    */
+    float *acc  = ot   + (size_t)kl;              /* [H][vh]                     */
+    float *gbuf = acc  + (size_t)H * vh;          /* [H][vh] gate                */
+    float *sc   = gbuf + (size_t)H * vh;          /* [last+1] scores             */
+
+    /* Double accumulators for the three absorbed reductions. Heap rather than caller
+     * scratch (which is float) or VLA (banned): kl is 512 on the real model, so this
+     * is 12 KB on a path that runs once per layer call. */
+    double *dq = (double *)malloc((size_t)(2 * kl + vh) * sizeof(double));
+    if (!dq) k3_fatal_oom("latent MLA accumulators",
+                          (size_t)(2 * kl + vh) * sizeof(double));
+    double *dv = dq + kl;                         /* [kl] latent output          */
+    double *dh = dv + kl;                         /* [vh] head output            */
+
+    /* ---- per-token projections; the cache gains one latent row per token ---- */
+    for (int t = 0; t < T; t++) {
+        const int p = cached + t;
+        const float *xt = x + (size_t)t * E;
+        k3_mmw(ql, xt, w->q_a, w->wdt, E, c->q_lora);
+        k3_rmsnorm(ql, ql, w->q_a_norm, c->q_lora, c->rms_eps);
+        k3_mmw(q + (size_t)t * H * qh, ql, w->q_b, w->wdt, c->q_lora, H * qh);
+
+        k3_mmw(ct, xt, w->kv_a, w->wdt, E, kvw);
+        /* the norm covers the latent only, never the rope slot -- same as cached */
+        k3_rmsnorm(ct, ct, w->kv_a_norm, kl, c->rms_eps);
+        memcpy(latc  + (size_t)p * kl, ct,      (size_t)kl * sizeof(float));
+        memcpy(ropec + (size_t)p * qr, ct + kl, (size_t)qr * sizeof(float));
+    }
+
+    /* ---- attention, per head, causal, entirely in latent space ---- */
+    for (int t = 0; t < T; t++) {
+        const int p = cached + t;
+        for (int h = 0; h < H; h++) {
+            const float *qtok = q + ((size_t)t * H + h) * qh;
+
+            /* absorbed query: qt = W_k[h]^T q_nope, walking kv_b's k rows for this
+             * head. Row r of kv_b is head r/kvd, and rows h*kvd .. h*kvd+qn-1 are
+             * the key block. The walk is row-major friendly: each row contributes
+             * q[i] * row[j] into qt[j]. */
+            for (int j = 0; j < kl; j++) dq[j] = 0.0;
+            for (int i = 0; i < qn; i++) {
+                const float qi = qtok[i];
+                if (qi == 0.0f) continue;
+                const void *row = mla_row_(w->kv_b, w->wdt, (size_t)h * kvd + i, kl);
+                for (int j = 0; j < kl; j++)
+                    dq[j] += (double)qi * (double)mla_at_(row, w->wdt, j);
+            }
+            for (int j = 0; j < kl; j++) qt[j] = (float)dq[j];
+
+            /* scores against the latent rows; the rope slot is UNROTATED but still
+             * scored, shared across heads -- invariant 4 survives absorption. */
+            float m = -INFINITY;
+            for (int s = 0; s <= p; s++) {
+                const float *ls = latc  + (size_t)s * kl;
+                const float *rs = ropec + (size_t)s * qr;
+                double d = 0.0;
+                for (int j = 0; j < kl; j++) d += (double)qt[j] * (double)ls[j];
+                for (int i = 0; i < qr; i++)
+                    d += (double)qtok[qn + i] * (double)rs[i];
+                sc[s] = (float)d * scale;
+                if (sc[s] > m) m = sc[s];
+            }
+            double z = 0.0;
+            for (int s = 0; s <= p; s++) { sc[s] = expf(sc[s] - m); z += sc[s]; }
+
+            /* latent-space aggregate, then ONE expansion through W_v[h] */
+            for (int j = 0; j < kl; j++) dv[j] = 0.0;
+            for (int s = 0; s <= p; s++) {
+                const float pr = (float)(sc[s] / z);
+                const float *ls = latc + (size_t)s * kl;
+                for (int j = 0; j < kl; j++) dv[j] += (double)pr * (double)ls[j];
+            }
+            for (int j = 0; j < kl; j++) ot[j] = (float)dv[j];
+
+            float *o = acc + (size_t)h * vh;
+            for (int v = 0; v < vh; v++) {
+                const void *row = mla_row_(w->kv_b, w->wdt, (size_t)h * kvd + qn + v, kl);
+                dh[v] = 0.0;
+                for (int j = 0; j < kl; j++)
+                    dh[v] += (double)mla_at_(row, w->wdt, j) * (double)ot[j];
+                o[v] = (float)dh[v];
+            }
+        }
+
+        /* gate BEFORE o_proj, no norm: identical to the cached path */
+        if (w->g) {
+            k3_mmw(gbuf, x + (size_t)t * E, w->g, w->wdt, E, H * vh);
+            for (int i = 0; i < H * vh; i++)
+                acc[i] *= 1.0f / (1.0f + expf(-gbuf[i]));
+        }
+        k3_mmw(out + (size_t)t * E, acc, w->o, w->wdt, H * vh, E);
+    }
+    free(dq);
+}
+
+size_t k3_mla_scratch_latent(const K3Cfg *c, int T, int cap)
+{
+    const int H = c->n_heads, qh = c->qk_nope + c->qk_rope;
+    return (size_t)T * H * qh                        /* q            */
+         + (size_t)(c->kv_lora + c->qk_rope)         /* ct transient */
+         + (size_t)c->q_lora                         /* ql           */
+         + (size_t)2 * c->kv_lora                    /* qt, ot       */
+         + (size_t)2 * H * c->v_head                 /* acc, gbuf    */
+         + (size_t)(cap > T ? cap : T);              /* scores       */
+}
+
+size_t k3_kv_latent_bytes_per_pos(const K3Cfg *c)
+{
+    int n_mla = 0;
+    for (int L = 0; L < c->n_layers; L++) if (k3_is_mla(c, L)) n_mla++;
+    return (size_t)n_mla * ((size_t)c->kv_lora + (size_t)c->qk_rope) * sizeof(float);
+}
+
 /* ---------------------------------------------------------------- router ---- */
 void k3_router(int *idx, float *w, const float *x, const float *W,
                const float *bias, int hidden, int n_experts, int topk,
@@ -730,6 +888,16 @@ void k3_decoder_layer_inc(float *h, float *block_residual, int *n_blocks,
                           int T, float *state, float *scratch,
                           float *kvc, float *ropec, int cached, int cap)
 {
+    k3_decoder_layer_inc_kv(h, block_residual, n_blocks, w, c, layer_idx, T, state,
+                            scratch, kvc, ropec, cached, cap, 0);
+}
+
+void k3_decoder_layer_inc_kv(float *h, float *block_residual, int *n_blocks,
+                             const K3LayerW *w, const K3Cfg *c, int layer_idx,
+                             int T, float *state, float *scratch,
+                             float *kvc, float *ropec, int cached, int cap,
+                             int kv_latent)
+{
     const int E = c->hidden;
     const int maxb = c->n_layers / c->attn_res_block + 2;
 
@@ -777,8 +945,11 @@ void k3_decoder_layer_inc(float *h, float *block_residual, int *n_blocks,
     /* attention */
     for (int t = 0; t < T; t++)
         k3_rmsnorm(hin + (size_t)t * E, h + (size_t)t * E, w->in_norm, E, c->rms_eps);
-    if (w->kda) k3_kda_layer(tmp, hin, w->kda, c, T, state, sub);
-    else        k3_mla_cached(tmp, hin, w->mla, c, T, sub, kvc, ropec, cached, cap);
+    if (w->kda)          k3_kda_layer(tmp, hin, w->kda, c, T, state, sub);
+    else if (kv_latent)  k3_mla_latent(tmp, hin, w->mla, c, T, sub, kvc, ropec,
+                                       cached, cap);
+    else                 k3_mla_cached(tmp, hin, w->mla, c, T, sub, kvc, ropec,
+                                       cached, cap);
 
     if (have_prefix) for (size_t i = 0; i < (size_t)T * E; i++) pref[i] += tmp[i];
     else             { memcpy(pref, tmp, (size_t)T * E * sizeof(float)); have_prefix = 1; }

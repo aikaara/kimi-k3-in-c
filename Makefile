@@ -36,20 +36,38 @@ LDFLAGS  ?= -lm -fopenmp
 # Flat include search across the module dirs: sources use "k3.h", "k3_cache.h" etc
 # rather than path-qualified includes, which keeps them relocatable.
 INCLUDES := -Iinclude -Iinclude/k3 -Ithird_party \
-            -Isrc/core -Isrc/io -Isrc/cache -Isrc/model -Isrc/tokenizer
+            -Isrc/core -Isrc/io -Isrc/cache -Isrc/model -Isrc/tokenizer \
+            -Isrc/engine -Isrc/chat -Isrc/gpu -Isrc/vision -Isrc/server
 
 # ----------------------------------------------------------------------------- files --
+# CPU-only builds link the stub; `make gpu` swaps in the CUDA backend (see below).
+GPU_SRC  ?= src/gpu/k3_gpu_stub.c
+
 ENGINE_SRC := src/core/k3_ops.c \
               src/io/k3_st.c src/io/k3_load.c src/io/k3_trunk.c \
               src/cache/k3_cache.c \
-              src/model/k3_bind.c
+              src/model/k3_bind.c \
+              src/engine/k3_engine.c \
+              $(GPU_SRC)
 ENGINE_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(ENGINE_SRC))
 
 CLI_SRC    := src/cli/k3_run.c
 CLI_BIN    := $(BIN)/k3
 
+# The serving layer (HTTP + Anthropic/OpenAI APIs), the XTML chat template and the
+# MoonViT-V2 vision tower. Compiled into the k3-serve binary and their own tests.
+CHAT_SRC   := src/chat/k3_chat.c
+VIT_SRC    := src/vision/k3_vit.c src/vision/k3_vit_bind.c
+SERVER_SRC := src/server/k3_http.c src/server/k3_api.c src/server/k3_img.c \
+              src/server/k3_backend_engine.c src/server/k3_serve.c
+CHAT_OBJ   := $(patsubst %.c,$(BUILD)/%.o,$(CHAT_SRC))
+VIT_OBJ    := $(patsubst %.c,$(BUILD)/%.o,$(VIT_SRC))
+SERVER_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(SERVER_SRC))
+SERVE_BIN  := $(BIN)/k3-serve
+
 # Tests that need no checkpoint. These run in CI on every push.
-UNIT_TESTS := test_ops test_cache test_st test_cfg test_tok scale_test k3_model
+UNIT_TESTS := test_ops test_cache test_st test_cfg test_tok scale_test k3_model \
+              test_chat test_vit test_server
 # Tests that need real shards. Built and run by `make test-all` with SHARD_DIR set;
 # see the weights-test target below.
 WEIGHT_TESTS := test_expert test_real_layer
@@ -65,7 +83,7 @@ TOK_FILES  ?= $(HOME)/k3model
 
 # ---------------------------------------------------------------------------- targets --
 .PHONY: all test test-all bench portable debug asan ubsan format clean install help \
-        tok cfg ops cache st oracle weights-test
+        tok cfg ops cache st oracle weights-test serve gpu gpu-check _gpu_link
 
 all: $(CLI_BIN)
 
@@ -75,6 +93,42 @@ $(BUILD)/%.o: %.c
 
 $(CLI_BIN): $(CLI_SRC) $(ENGINE_OBJ) | $(BIN)
 	$(CC) $(CFLAGS) $(INCLUDES) $(CLI_SRC) $(ENGINE_OBJ) -o $@ $(LDFLAGS)
+
+## serve: the HTTP server (Anthropic /v1/messages + OpenAI /v1/responses)
+serve: $(SERVE_BIN)
+$(SERVE_BIN): $(SERVER_OBJ) $(CHAT_OBJ) $(VIT_OBJ) $(ENGINE_OBJ) | $(BIN)
+	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@ $(LDFLAGS) -lpthread
+
+# ------------------------------------------------------------------------- gpu ----
+# The CUDA backend. `make gpu` swaps the stub for src/gpu/k3_gpu.cu, sets K3_USE_CUDA,
+# and links the CLI and server with nvcc. It needs the CUDA toolkit; a plain `make`
+# stays CPU-only and needs nothing new. Compiled for sm_80 (A100) and sm_89 (L40/L40S).
+NVCC     ?= nvcc
+GPU_ARCH ?= -gencode arch=compute_80,code=sm_80 -gencode arch=compute_89,code=sm_89
+NVCCFLAGS ?= -O3 -std=c++14 -Xcompiler "-fopenmp -O3" $(GPU_ARCH)
+
+## gpu: build bin/k3 and bin/k3-serve with the CUDA backend
+gpu: | $(BIN)
+	@mkdir -p $(BUILD)/gpu
+	$(NVCC) $(NVCCFLAGS) -DK3_USE_CUDA $(INCLUDES) -c src/gpu/k3_gpu.cu \
+	    -o $(BUILD)/gpu/k3_gpu.o
+	$(MAKE) GPU_SRC= CFLAGS="$(CFLAGS) -DK3_USE_CUDA" \
+	    ENGINE_EXTRA="$(BUILD)/gpu/k3_gpu.o" LDFLAGS="$(LDFLAGS) -lcudart -lstdc++" \
+	    _gpu_link
+
+# Internal: link the CPU objects + the compiled CUDA object into both binaries.
+_gpu_link: $(ENGINE_OBJ) $(SERVER_OBJ) $(CHAT_OBJ) $(VIT_OBJ) | $(BIN)
+	$(CC) $(CFLAGS) $(INCLUDES) $(CLI_SRC) $(ENGINE_OBJ) $(ENGINE_EXTRA) \
+	    -o $(CLI_BIN) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(INCLUDES) $(SERVER_OBJ) $(CHAT_OBJ) $(VIT_OBJ) $(ENGINE_OBJ) \
+	    $(ENGINE_EXTRA) -o $(SERVE_BIN) $(LDFLAGS) -lpthread
+
+## gpu-check: compile the CUDA backend for both target archs WITHOUT a GPU (CI gate)
+gpu-check:
+	@mkdir -p $(BUILD)/gpu
+	$(NVCC) $(NVCCFLAGS) -DK3_USE_CUDA $(INCLUDES) -c src/gpu/k3_gpu.cu \
+	    -o $(BUILD)/gpu/k3_gpu.o
+	@echo "CUDA backend compiles for sm_80 and sm_89"
 
 $(BIN):
 	@mkdir -p $(BIN)
@@ -107,6 +161,23 @@ $(BIN)/scale_test: tests/unit/scale_test.c $(BUILD)/src/core/k3_ops.o | $(BIN)
 $(BIN)/k3_model: tests/unit/k3_model.c $(BUILD)/src/core/k3_ops.o | $(BIN)
 	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@ $(LDFLAGS)
 
+# The XTML chat template: portable C99, no OpenMP, runs on any machine with the
+# synthetic tokenizer fixture, exactly like test_tok.
+$(BIN)/test_chat: tests/unit/test_chat.c $(CHAT_SRC) | $(BIN)
+	$(CC) -O2 -std=c99 $(WARN) -Wno-unused-function $(INCLUDES) $^ -o $@ -lm
+
+# The MoonViT-V2 vision tower against its committed reference fixture.
+$(BIN)/test_vit: tests/unit/test_vit.c $(VIT_OBJ) $(BUILD)/src/core/k3_ops.o \
+                 $(BUILD)/src/io/k3_st.o | $(BIN)
+	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@ $(LDFLAGS)
+
+# The serving layer end to end, over a real socket, with a scripted fake backend so
+# it needs no model. Links only the protocol objects + the chat template.
+$(BIN)/test_server: tests/unit/test_server.c $(BUILD)/src/server/k3_http.o \
+                    $(BUILD)/src/server/k3_api.o $(BUILD)/src/server/k3_img.o \
+                    $(CHAT_OBJ) | $(BIN)
+	$(CC) $(CFLAGS) $(INCLUDES) -Wno-unused-function $^ -o $@ $(LDFLAGS) -lpthread
+
 $(BIN)/bench_kernels: benchmarks/bench_kernels.c $(BUILD)/src/core/k3_ops.o | $(BIN)
 	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@ $(LDFLAGS)
 
@@ -121,6 +192,9 @@ test: $(TEST_BINS)
 	    || echo "  (skipped: no tokenizer files at $(TOK_FILES))"
 	@echo "== real dimensions ==";   ./$(BIN)/scale_test
 	@echo "== full-model oracle =="; ./$(BIN)/k3_model $(FIXTURES)
+	@echo "== xtml chat template =="; ./$(BIN)/test_chat $(FIXTURES)/chat
+	@echo "== vision tower ==";      ./$(BIN)/test_vit $(FIXTURES)/vit
+	@echo "== serving layer ==";     ./$(BIN)/test_server $(FIXTURES)/chat
 	@echo; echo "ALL WEIGHTLESS TESTS PASSED"
 
 ## test-all: adds tests that need a real checkpoint (set SHARD_DIR)

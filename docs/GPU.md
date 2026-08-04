@@ -26,6 +26,14 @@ uses double, and the KV latent is bf16. The contract is **greedy-token equality 
 logit tolerance** against the CPU oracle, checked by `tools/gpu_conform.sh` on a
 machine with a device. `make gpu-check` only proves it compiles.
 
+**This has now been run.** On an NVIDIA A100 80GB (Modal, `deploy/modal_conform.py`,
+2026-08-04), against a tiny random checkpoint with the real architecture and on-disk
+format (`tools/make_conform_model.py`): argmax match, max relative logit diff
+**2.2e-04** against a 1e-2 bar. The first execution campaign surfaced exactly one
+kernel bug — the batched MXFP4 down-projection multiplying every expert against
+expert 0's activation (see `k3g_mxfp4_gather`'s `xstride` comment) — found by the
+per-layer digest bisection (`K3_DEBUG_LAYERS`), which is left in for the next one.
+
 ## Throughput: what to actually expect
 
 The original goal was **300–400 tokens/s** on an A100 or L40S. That number is

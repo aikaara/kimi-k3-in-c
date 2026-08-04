@@ -1,0 +1,7 @@
+.git
+.claude
+.env
+bin
+build
+build_cmake
+__pycache__

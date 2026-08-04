@@ -113,7 +113,8 @@ gpu: | $(BIN)
 	$(NVCC) $(NVCCFLAGS) -DK3_USE_CUDA $(INCLUDES) -c src/gpu/k3_gpu.cu \
 	    -o $(BUILD)/gpu/k3_gpu.o
 	$(MAKE) GPU_SRC= CFLAGS="$(CFLAGS) -DK3_USE_CUDA" \
-	    ENGINE_EXTRA="$(BUILD)/gpu/k3_gpu.o" LDFLAGS="$(LDFLAGS) -lcudart -lstdc++" \
+	    ENGINE_EXTRA="$(BUILD)/gpu/k3_gpu.o" \
+	    LDFLAGS="$(LDFLAGS) -L/usr/local/cuda/lib64 -lcudart -lstdc++" \
 	    _gpu_link
 
 # Internal: link the CPU objects + the compiled CUDA object into both binaries.

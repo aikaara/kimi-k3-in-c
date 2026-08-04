@@ -34,11 +34,11 @@ APP_NAME = "kimi-k3"
 GPU = os.environ.get("K3_GPU", "A100-80GB")   # "A100-80GB" or "L40S"
 PORT = 8399
 
-# The GPU image: build the CUDA backend from the repo via the deploy Dockerfile. The
-# build context is the repo root (two levels up from this file).
+# The GPU image: build the CUDA backend from the repo via the deploy Dockerfile.
+# Run `modal` commands from the REPO ROOT so the build context ('.') is the repo.
 image = modal.Image.from_dockerfile(
     "deploy/Dockerfile",
-    context_mount=modal.Mount.from_local_dir(".", remote_path="."),
+    context_dir=".",
     gpu=GPU,  # build for the arch we will run on
 )
 

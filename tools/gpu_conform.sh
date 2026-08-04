@@ -23,11 +23,17 @@ shift || true
 
 command -v nvcc >/dev/null 2>&1 || { echo "nvcc not found (need the CUDA toolkit)"; exit 2; }
 
-echo "== building the CUDA backend =="
-make gpu >/dev/null
+# K3_CONFORM_NO_BUILD skips the rebuild when the binaries were built into the image
+# (the Modal path); K3_CONFORM_IDS overrides the prompt ids, needed when the model
+# under test has a smaller vocabulary than the released checkpoint (the tiny conform
+# model from tools/make_conform_model.py has vocab 300).
+if [ -z "${K3_CONFORM_NO_BUILD:-}" ]; then
+    echo "== building the CUDA backend =="
+    make gpu >/dev/null
+fi
 ./bin/k3 --list-gpus | grep -q "gpu 0" || { echo "no CUDA device visible"; exit 2; }
 
-IDS="1008,10484,318,15383,387"
+IDS="${K3_CONFORM_IDS:-1008,10484,318,15383,387}"
 CPU=/tmp/k3_cpu_logits.bin
 GPU=/tmp/k3_gpu_logits.bin
 

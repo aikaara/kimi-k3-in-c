@@ -339,8 +339,8 @@ static int k3_json_valid(const char *s, size_t n)
  * the lead line, separated by a newline). */
 static const char *const k3_wording[] = {
     /* W_TOOL_DECLARE */ "The following tools are available to you, declared below.",
-    /* W_EFFORT       */ "Requested reasoning effort: %s. Budget the length of your "
-                         "thinking accordingly.",
+    /* W_EFFORT       */ ("Requested reasoning effort: %s. Budget the length of your "
+                          "thinking accordingly."),
     /* W_CHOICE_NONE  */ "Do not call any tools for this reply. Answer directly.",
     /* W_CHOICE_NAMED */ "For this reply you must call the tool named \"%s\".",
     /* W_RESP_FORMAT  */ "Format your reply exactly as instructed below.",
@@ -355,25 +355,35 @@ int k3_chat_ids(const struct Tok *tok, K3ChatIds *ids, char *err, size_t errsz)
         return -1;
     }
     const Tok *T = k3c_tok(tok);
-    const struct { const char *name; int *slot; } req[4] = {
-        { "[open]",       &ids->open       },
-        { "[sep]",        &ids->sep        },
-        { "[close]",      &ids->close      },
-        { "[end_of_msg]", &ids->end_of_msg },
+    /* Two spellings per structural token, RELEASED first. The technical report
+     * writes [open]/[sep]/[close]/[end_of_msg] in prose, but the shipped
+     * tokenizer_config.json declares the content strings with <|...|> delimiters
+     * (verified against the released checkpoint's added-token block). The bracket
+     * forms stay as a fallback because the synthetic test fixtures use them. */
+    const struct { const char *rel, *alt; int *slot; } req[4] = {
+        { "<|open|>",       "[open]",       &ids->open       },
+        { "<|sep|>",        "[sep]",        &ids->sep        },
+        { "<|close|>",      "[close]",      &ids->close      },
+        { "<|end_of_msg|>", "[end_of_msg]", &ids->end_of_msg },
     };
     for (int i = 0; i < 4; i++) {
-        *req[i].slot = k3_tok_special_id(T, req[i].name);
+        *req[i].slot = k3_tok_special_id(T, req[i].rel);
+        if (*req[i].slot < 0) *req[i].slot = k3_tok_special_id(T, req[i].alt);
         if (*req[i].slot < 0) {
             /* Failing loudly here is the point of resolving by content: a missing
              * structural token means every template this code builds would be a
              * base-model continuation, wrong on the first generated token. */
             k3c_err(err, errsz,
-                    "tokenizer added-token block has no \"%s\": cannot build the "
-                    "XTML chat template", req[i].name);
+                    "tokenizer added-token block has neither \"%s\" nor \"%s\": "
+                    "cannot build the XTML chat template", req[i].rel, req[i].alt);
             return -1;
         }
     }
-    ids->media = k3_tok_special_id(T, "[media]");   /* optional: -1 on text-only */
+    /* Optional media placeholder, -1 on a text-only tokenizer. The released
+     * checkpoint ships a media FAMILY (<|media_begin|> <|media_content|>
+     * <|media_end|> <|media_pad|>); the per-position placeholder is media_pad. */
+    ids->media = k3_tok_special_id(T, "<|media_pad|>");
+    if (ids->media < 0) ids->media = k3_tok_special_id(T, "[media]");
     return 0;
 }
 

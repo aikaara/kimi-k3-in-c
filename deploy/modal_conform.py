@@ -39,12 +39,16 @@ image = (
         ignore=[".git", ".claude", ".env", "bin", "build", "build_cmake", "docs/images",
                 "docs/kimi-k3-tech-report.pdf", "__pycache__"],
     )
-    # Portable arch: the builder's CPU is not the runner's. The CPU gates run here,
+    # CFLAGS passed EXPLICITLY, not via ARCH: Modal's builder exports CFLAGS=-g0,
+    # which silently defeats the Makefile's `CFLAGS ?=` default and strips
+    # -fopenmp - and with it the expert prefetch parallelism (k3_cache.c's
+    # `omp parallel for`), collapsing expert reads to queue depth 1. Measured:
+    # 37 MB/s vs ~400 MB/s. Portable arch (-mavx2 -mfma): builder != runner. The CPU gates run here,
     # on the builder, where they are cheap; `make gpu` then produces both binaries
     # with the CUDA backend linked in (compilation needs nvcc, not a GPU).
     .run_commands(
-        "cd /opt/k3 && make ARCH='-mavx2 -mfma' -j test",
-        "cd /opt/k3 && make gpu ARCH='-mavx2 -mfma'",
+        "cd /opt/k3 && make -j test CFLAGS='-O3 -std=gnu99 -Wall -Wextra -Wpointer-arith -Wshadow -Wvla -Wno-unused-parameter -mavx2 -mfma -fopenmp -ffp-contract=off'",
+        "cd /opt/k3 && make gpu CFLAGS='-O3 -std=gnu99 -Wall -Wextra -Wpointer-arith -Wshadow -Wvla -Wno-unused-parameter -mavx2 -mfma -fopenmp -ffp-contract=off'",
     )
 )
 

@@ -33,7 +33,7 @@ image = (
                 "docs/images", "docs/kimi-k3-tech-report.pdf", "__pycache__"],
     )
     .run_commands(
-        "cd /opt/k3 && make gpu ARCH='-mavx2 -mfma'",
+        "cd /opt/k3 && make gpu CFLAGS='-O3 -std=gnu99 -Wall -Wextra -Wpointer-arith -Wshadow -Wvla -Wno-unused-parameter -mavx2 -mfma -fopenmp -ffp-contract=off'",
     )
 )
 
@@ -51,14 +51,50 @@ TRUNK_DIR = "/trunk"
     timeout=4 * 60 * 60,
     cpu=16,
     memory=196608,   # 192 GB host RAM: pinned trunk layers + a large host expert cache
+    # Local NVMe scratch. The engine's I/O design assumes fast local storage: the
+    # trunk streamer issues ONE large pread per layer, which is optimal on NVMe and
+    # pathological on a FUSE network volume (measured: ~38 MB/s single-stream vs
+    # ~400 MB/s with parallel readers). Copying the data local once restores the
+    # engine's design assumptions; 1.8 TiB holds model + trunk with headroom.
+    ephemeral_disk=1_900_000,   # MiB
 )
 def run(prompt: str = "The capital of France is", gen: int = 8,
         vram_gb: float = 76.0, trunk_gb: float = 100.0, cache_gb: float = 60.0,
         max_positions: int = 4096) -> int:
     subprocess.run(["nvidia-smi", "-L"])
+
+    # ---- localise the data: volume -> /tmp NVMe, parallel workers ----
+    # Sixteen concurrent cp streams get volume-aggregate bandwidth (the same trick
+    # the staging download uses); one stream gets ~38 MB/s. Falls back to serving
+    # straight from the volumes if local disk is too small.
+    import shutil, time
+    local_model, local_trunk = "/tmp/model", "/tmp/trunk"
+    model_dir, trunk_dir = MODEL_DIR, TRUNK_DIR
+    free_gb = shutil.disk_usage("/tmp").free / 1e9
+    need_gb = 1_700
+    if free_gb > need_gb:
+        t0 = time.time()
+        os.makedirs(local_model, exist_ok=True)
+        r = subprocess.run(
+            f"ls {MODEL_DIR} | xargs -P 16 -I{{}} cp -r {MODEL_DIR}/{{}} {local_model}/",
+            shell=True)
+        r2 = subprocess.run(["cp", "-r", TRUNK_DIR, local_trunk])
+        if r.returncode == 0 and r2.returncode == 0:
+            model_dir, trunk_dir = local_model, local_trunk
+            gb = sum(os.path.getsize(os.path.join(dp, f))
+                     for d in (local_model, local_trunk)
+                     for dp, _, fs in os.walk(d) for f in fs) / 1e9
+            print(f"localised {gb:.0f} GB to NVMe in {time.time()-t0:.0f}s "
+                  f"({gb/(time.time()-t0):.2f} GB/s)", flush=True)
+        else:
+            print("localise failed; serving from the volumes (slow)", flush=True)
+    else:
+        print(f"only {free_gb:.0f} GB local disk; serving from the volumes (slow)",
+              flush=True)
+
     cmd = [
-        "./bin/k3", MODEL_DIR,
-        "--trunk", TRUNK_DIR,
+        "./bin/k3", model_dir,
+        "--trunk", trunk_dir,
         "--tok", MODEL_DIR,
         "--gpu", "0", "--vram-gb", str(vram_gb),
         "--trunk-gb", str(trunk_gb), "--cache-gb", str(cache_gb),

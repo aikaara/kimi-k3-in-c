@@ -1,23 +1,23 @@
 {
   "added_tokens_decoder": {
     "260": {
-      "content": "[open]",
+      "content": "<|open|>",
       "special": true
     },
     "261": {
-      "content": "[sep]",
+      "content": "<|sep|>",
       "special": true
     },
     "262": {
-      "content": "[close]",
+      "content": "<|close|>",
       "special": true
     },
     "263": {
-      "content": "[end_of_msg]",
+      "content": "<|end_of_msg|>",
       "special": true
     },
     "264": {
-      "content": "[media]",
+      "content": "<|media_pad|>",
       "special": true
     }
   }

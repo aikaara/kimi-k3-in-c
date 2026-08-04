@@ -102,6 +102,12 @@ typedef struct {
      * layers are 3,7,11,...,87,91,92 and layers 91 and 92 are BOTH MLA. */
     int  n_full_attn;
     int *full_attn;        /* one-based layer indices */
+
+    /* max_position_embeddings, or 0 when the config does not state it. OPTIONAL by
+     * design, unlike every field above: it is a serving ceiling, not an architecture
+     * parameter, so an absent value cannot silently select a different model. The
+     * released config states 1048576 (the 1M context). */
+    int  max_pos;
 } K3Cfg;
 
 int  k3_is_mla(const K3Cfg *c, int layer);   /* layer is ZERO-based */
@@ -205,6 +211,37 @@ void   k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c
                      float *kvc, float *ropec, int cached, int cap);
 void   k3_mla(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
               int T, float *scratch);
+
+/* MLA over the COMPRESSED-LATENT cache, the long-context layout.
+ *
+ * k3_mla_cached stores EXPANDED per-head keys and values: 2.37 MB per position across
+ * the 24 MLA layers, which caps practical context at tens of thousands of positions.
+ * This variant stores what kv_a actually emitted: the RMSNormed 512-float latent
+ * (latc, [cap][kv_lora]) plus the 64 shared rope values (ropec, [cap][qk_rope]),
+ * ~55 KB per position over 24 layers, 43x smaller. That is the difference between a
+ * million-token context needing 2.37 TB and needing 55 GB.
+ *
+ * The kv_b expansion is ABSORBED rather than replayed. For head h with per-head blocks
+ * W_k[h] ([qk_nope][kv_lora]) and W_v[h] ([v_head][kv_lora]) of kv_b:
+ *
+ *   score(s) = q_nope . (W_k[h] c_s) + q_rope . r_s
+ *            = (W_k[h]^T q_nope) . c_s + q_rope . r_s      one 512-wide query per head
+ *   out      = sum_s p_s (W_v[h] c_s)
+ *            = W_v[h] (sum_s p_s c_s)                       one expansion per TOKEN
+ *
+ * so each step costs H small matvecs against kv_b instead of one per CACHED POSITION,
+ * which is what made caching the latent "42x smaller but far slower" in the expanded
+ * path's analysis. Algebraically identical, floating-point REASSOCIATED: this path is
+ * gated by greedy-token equality plus logit tolerance against the expanded path
+ * (GATE 4 in tests/unit/k3_model.c), not by bit equality.
+ */
+size_t k3_mla_scratch_latent(const K3Cfg *c, int T, int cap);
+void   k3_mla_latent(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
+                     int T, float *scratch, float *latc, float *ropec,
+                     int cached, int cap);
+
+/* Bytes of latent-mode KV cache per position across the model's MLA layers, fp32. */
+size_t k3_kv_latent_bytes_per_pos(const K3Cfg *c);
 
 /* MoE routing, one token. modeling_kimi_linear.py:703-759.
  *
@@ -472,6 +509,16 @@ void   k3_decoder_layer_inc(float *h, float *block_residual, int *n_blocks,
                             const K3LayerW *w, const K3Cfg *c, int layer_idx,
                             int T, float *state, float *scratch,
                             float *kvc, float *ropec, int cached, int cap);
+
+/* As k3_decoder_layer_inc, with the KV layout selectable: kv_latent zero keeps the
+ * expanded per-head cache (kvc is [cap][n_heads*(qk_nope+v_head)]); non-zero selects
+ * the compressed-latent cache (kvc is [cap][kv_lora]) via k3_mla_latent. The two
+ * layouts are NOT interchangeable mid-sequence: pick one at allocation and keep it. */
+void   k3_decoder_layer_inc_kv(float *h, float *block_residual, int *n_blocks,
+                               const K3LayerW *w, const K3Cfg *c, int layer_idx,
+                               int T, float *state, float *scratch,
+                               float *kvc, float *ropec, int cached, int cap,
+                               int kv_latent);
 
 /* ---------------------------------------------------------------- MXFP4 ---- */
 /* Dequantise OCP MX FP4, the format Kimi K3 ships its routed experts in.

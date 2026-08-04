@@ -46,7 +46,9 @@ static int hm_get(hmap *m, const char *k, int klen){
 }
 
 typedef struct { char *str; int len; int id; } Special;
-typedef struct {
+/* The struct tag exists so public headers (k3_engine.h, k3_chat.h) can forward-declare
+ * `struct Tok` without pulling this whole header into every consumer. */
+typedef struct Tok {
     hmap vocab;          /* stringa byte-level -> id */
     hmap merges;         /* "left\0right" -> rank */
     char **id2str; int *id_added; int n_ids;   /* id -> string; id_added=1 for an added token (emitted literally) */

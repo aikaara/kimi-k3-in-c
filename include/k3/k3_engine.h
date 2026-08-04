@@ -85,6 +85,14 @@ struct Tok  *k3_engine_tok(K3Engine *e);          /* NULL when no tok_dir was gi
 int          k3_engine_max_positions(const K3Engine *e);
 int          k3_engine_gpu(const K3Engine *e);    /* device ordinal or -1             */
 
+/* The underlying expert cache and streamed trunk, for the CLI's detailed reporting
+ * (k3_cache_report, trace dumps). trunk is NULL when the trunk is resident. These are
+ * windows into engine-owned state: read, never free. */
+struct K3Cache;
+struct K3Trunk;
+struct K3Cache *k3_engine_cache(K3Engine *e);
+struct K3Trunk *k3_engine_trunk(K3Engine *e);
+
 /* ---- sequence lifecycle -----------------------------------------------------------
  * A sequence is: reset, then one or more prefill calls, then decode steps. cached()
  * reports the number of positions currently held. reset() clears the KDA state, the

@@ -45,7 +45,7 @@ typedef struct {
 /* O_DIRECT alignment. Offset, length and buffer must all be multiples of this. */
 #define K3_ST_ALIGN 4096
 
-typedef struct {
+typedef struct K3St {         /* tagged so headers can forward-declare it */
     int       *fd;            /* one open descriptor per shard             */
     int       *dfd;           /* the same shards opened O_DIRECT, or -1    */
     char     **path;

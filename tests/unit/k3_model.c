@@ -414,7 +414,104 @@ int main(int argc, char **argv)
         free(kvc); free(rpc); free(sc_i); free(h_i); free(br_i); free(ks_i); free(lg_i); free(gi);
     }
 
-    const int pass = (tf_gen_ok == tf_gen) && (gok == T - np);
+    /* ---- GATE 4: LATENT-KV incremental decode --------------------------------------
+     * Gate 3 carries the EXPANDED per-head KV cache. The latent cache stores the
+     * 512-float compressed latent plus the shared rope slot instead, with the kv_b
+     * expansion absorbed into the query and output sides (k3_mla_latent). That is
+     * algebraically the same attention, floating-point REASSOCIATED, so the bar here
+     * is: the SAME greedy tokens as full recompute, plus final-step logits within
+     * 1e-4 relative of the expanded incremental path. Token equality is the gate that
+     * matters (argmax has no partial credit); the logit comparison exists to catch a
+     * systematic error that argmax happens to survive on this tiny model. */
+    int lat_ok = -1;
+    double lat_logit_rel = 0.0;
+    {
+        const size_t lper = (size_t)T * (size_t)c.kv_lora;   /* per layer */
+        const size_t rpp2 = (size_t)T * (size_t)c.qk_rope;
+        float *lc  = (float *)calloc(lper * (size_t)c.n_layers, sizeof(float));
+        float *rc2 = (float *)calloc(rpp2 * (size_t)c.n_layers, sizeof(float));
+        size_t need_l = k3_mla_scratch_latent(&c, T, T);
+        size_t ll = k3_layer_scratch(&c, T);
+        if (ll > need_l) need_l = ll;
+        if (alt > need_l) need_l = alt;
+        float *sc_l = (float *)malloc(need_l * sizeof(float));
+        float *h_l  = (float *)malloc((size_t)T * (size_t)c.hidden * sizeof(float));
+        float *br_l = (float *)malloc((size_t)T * (size_t)maxb * (size_t)c.hidden * sizeof(float));
+        float *ks_l = (float *)malloc(kper * (size_t)c.n_layers * sizeof(float));
+        float *lg_l = (float *)malloc((size_t)c.vocab * sizeof(float));
+        float *lg_e = (float *)malloc((size_t)c.vocab * sizeof(float));
+        int *gl = (int *)malloc((size_t)T * sizeof(int));
+
+        if (lc && rc2 && sc_l && h_l && br_l && ks_l && lg_l && lg_e && gl) {
+            memcpy(gl, full, (size_t)np * sizeof(int));
+            memset(ks_l, 0, kper * (size_t)c.n_layers * sizeof(float));
+            lat_ok = 0;
+            int cached = 0;
+            for (int step = 0; cached < T - 1 || step == 0; step++) {
+                const int base = cached;
+                const int nT   = (step == 0) ? np : 1;
+                for (int t = 0; t < nT; t++)
+                    memcpy(h_l + (size_t)t * c.hidden,
+                           m->embed + (size_t)gl[base + t] * c.hidden,
+                           (size_t)c.hidden * sizeof(float));
+                memset(br_l, 0, (size_t)nT * (size_t)maxb * (size_t)c.hidden * sizeof(float));
+                int nb_l = 0;
+                for (int L = 0; L < c.n_layers; L++)
+                    k3_decoder_layer_inc_kv(h_l, br_l, &nb_l, &m->lay[L], &c, L, nT,
+                                            ks_l + kper * (size_t)L, sc_l,
+                                            lc  + lper * (size_t)L,
+                                            rc2 + rpp2 * (size_t)L, base, T, 1);
+                float *fold = sc_l, *src = fold + c.hidden;
+                const int lastt = nT - 1;
+                if (m->out_res_norm && m->out_res_proj) {
+                    for (int i = 0; i < c.hidden; i++)
+                        fold[i] = m->out_res_norm[i] * m->out_res_proj[i];
+                    for (int b = 0; b < nb_l; b++)
+                        memcpy(src + (size_t)b * c.hidden,
+                               br_l + ((size_t)lastt * maxb + b) * c.hidden,
+                               (size_t)c.hidden * sizeof(float));
+                    memcpy(src + (size_t)nb_l * c.hidden,
+                           h_l + (size_t)lastt * c.hidden, (size_t)c.hidden * sizeof(float));
+                    k3_attn_res(h_l + (size_t)lastt * c.hidden, src, fold,
+                                nb_l + 1, c.hidden, c.rms_eps);
+                }
+                float *nrm = sc_l;
+                k3_rmsnorm(nrm, h_l + (size_t)lastt * c.hidden, m->final_norm,
+                           c.hidden, c.rms_eps);
+                k3_matmul(lg_l, nrm, m->lm_head, c.hidden, c.vocab);
+
+                cached = base + nT;
+                if (cached >= T) break;
+                gl[cached] = argmax_(lg_l, c.vocab);
+            }
+            for (int i = np; i < T; i++) if (gl[i] == full[i]) lat_ok++;
+
+            /* Final-step logits against the FULL-RECOMPUTE forward at the SAME
+             * position. The decode loop's last iteration fed position T-2 and its
+             * logits predict token T-1, so the matching teacher-forced row is T-2:
+             * row i of a teacher-forced forward predicts token i+1. Comparing at
+             * T-1 instead compares predictions for DIFFERENT tokens and reports a
+             * spurious O(1) difference. */
+            forward(m, &c, full, T, lg, scratch, h, br, ks);
+            memcpy(lg_e, lg + (size_t)(T - 2) * (size_t)c.vocab,
+                   (size_t)c.vocab * sizeof(float));
+            for (int i = 0; i < c.vocab; i++) {
+                const double d = fabs((double)lg_l[i] - (double)lg_e[i]);
+                const double r = d / (fabs((double)lg_e[i]) > 1.0
+                                      ? fabs((double)lg_e[i]) : 1.0);
+                if (r > lat_logit_rel) lat_logit_rel = r;
+            }
+        }
+        printf("GATE 4  latent KV      : %d/%d generated tokens match full_ids"
+               "  <- compressed-latent cache, absorbed kv_b\n"
+               "        final logits    : max rel diff %.2e vs full recompute"
+               " (bar 1e-4)\n", lat_ok, T - np, lat_logit_rel);
+        free(lc); free(rc2); free(sc_l); free(h_l); free(br_l); free(ks_l);
+        free(lg_l); free(lg_e); free(gl);
+    }
+
+    const int pass = (tf_gen_ok == tf_gen) && (gok == T - np)
+                  && (lat_ok == T - np) && (lat_logit_rel < 1e-4);
     printf("\nVERDICT: %s\n", pass ? "ENGINE MATCHES THE REFERENCE EXACTLY"
                                    : "MISMATCH, see the counts above");
     if (!pass) {

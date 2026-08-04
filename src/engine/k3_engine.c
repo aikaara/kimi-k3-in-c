@@ -308,6 +308,15 @@ static int fwd_(K3Engine *e, const int *ids, const float *rows, int T, int want_
     }
 
     memset(e->br, 0, (size_t)T * maxb * E * sizeof(float));
+    /* K3_DEBUG_LAYERS: per-layer digest of the LAST position's hidden state, to
+     * stderr, for CPU-vs-GPU bisection (tools/gpu_conform.sh). Same format as the
+     * CUDA backend prints, so the first divergent layer is a diff away. */
+    const int dbg = getenv("K3_DEBUG_LAYERS") != NULL;
+    if (dbg) {
+        const float *ht = e->h + (size_t)(T - 1) * E;
+        fprintf(stderr, "[dbg] embed  h[-1] = %+.6e %+.6e %+.6e %+.6e\n",
+                ht[0], ht[1], ht[2], ht[3]);
+    }
     int nb = 0;
     for (int L = 0; L < e->n_bound; L++) {
         if (e->use_trunk) {
@@ -332,6 +341,11 @@ static int fwd_(K3Engine *e, const int *ids, const float *rows, int T, int want_
             k3_decoder_layer_inc_kv(e->h, e->br, &nb, &e->lay[L].lay, c, L, T,
                                     e->ks + e->kper * (size_t)L, e->sc,
                                     NULL, NULL, 0, 0, 0);
+        }
+        if (dbg) {
+            const float *ht = e->h + (size_t)(T - 1) * E;
+            fprintf(stderr, "[dbg] L%-4d  h[-1] = %+.6e %+.6e %+.6e %+.6e\n",
+                    L, ht[0], ht[1], ht[2], ht[3]);
         }
     }
 

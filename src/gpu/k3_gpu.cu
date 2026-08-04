@@ -56,6 +56,9 @@ extern "C" {
 #include "k3_gpu.h"
 }
 #include "k3_gpu_backend.h"
+extern "C" {
+#include "k3_engine.h"       /* k3_engine_max_positions: caps the device KV arena */
+}
 
 /* ------------------------------------------------------------------ utilities ---- */
 #define K3_CUDA_CHECK(call)                                                           \
@@ -521,11 +524,20 @@ typedef struct {
 } K3GQPtr;
 
 /* Batched MXFP4 matvec over expert matrix triplets [w1, w2, w3] per expert:
- * Y[e][r] = W(mats[e*3 + which])[r][:in] . X[:in], nibbles expanded in registers,
- * never materialised - the same contract as k3_matmul_mxfp4, and the same
- * per-32-group scale factoring (invariant: low nibble = EVEN element). A NULL
- * matrix (a dropped expert) writes zeros so the weighted sum stays well-defined. */
-__global__ static void k3g_mxfp4_gather(float *Y, const float *X, const K3GQPtr *mats,
+ * Y[e][r] = W(mats[e*3 + which])[r][:in] . X[e * xstride .. +in], nibbles expanded
+ * in registers, never materialised - the same contract as k3_matmul_mxfp4, and the
+ * same per-32-group scale factoring (invariant: low nibble = EVEN element).
+ *
+ * xstride is LOAD BEARING. The gate/up matmuls (w1/w3) share ONE input, the latent
+ * z, so xstride is 0. The down-projection (w2) consumes EACH EXPERT'S OWN SiTU
+ * activation, so xstride is the activation width. Passing 0 there multiplies every
+ * expert against expert 0's activation - which still produces bounded, plausible
+ * output and only shows up as a CPU-vs-GPU logit mismatch (how it was caught).
+ *
+ * A NULL matrix (a dropped expert) writes zeros so the weighted sum stays
+ * well-defined. */
+__global__ static void k3g_mxfp4_gather(float *Y, const float *X, int xstride,
+                                        const K3GQPtr *mats,
                                         int which, int in, int rows, int group)
 {
     extern __shared__ float sh[];
@@ -535,6 +547,7 @@ __global__ static void k3g_mxfp4_gather(float *Y, const float *X, const K3GQPtr 
     const unsigned char *pr = m->p + (size_t)r * (in / 2);
     const unsigned char *sr = m->s + (size_t)r * ((in + group - 1) / group);
     const int ngrp = (in + group - 1) / group;
+    const float *xe = X + (size_t)e * xstride;
 
     float acc = 0.f;
     for (int g = threadIdx.x; g < ngrp; g += blockDim.x) {
@@ -542,7 +555,7 @@ __global__ static void k3g_mxfp4_gather(float *Y, const float *X, const K3GQPtr 
         if (sb == 255) continue;                 /* NaN scale contributes nothing */
         const float mult = exp2f((float)sb - 127.f);
         const unsigned char *pb = pr + (size_t)g * (group / 2);
-        const float *xg = X + (size_t)g * group;
+        const float *xg = xe + (size_t)g * group;
         int n = in - g * group;
         if (n > group) n = group;
         float s = 0.f;
@@ -632,6 +645,7 @@ struct K3Gpu {
 
     __nv_bfloat16 *kv_lat, *kv_rope;
     int kv_cap;
+    int max_pos;                 /* engine ceiling; bounds the device KV arena    */
 
     float *kstate;
     size_t kper;
@@ -986,7 +1000,8 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
     size_t remain = budget > used ? budget - used : 0;
 
     {
-        size_t want_pos = (size_t)1 << 20;                    /* aim: 1M context */
+        size_t want_pos = g->max_pos > 0 ? (size_t)g->max_pos
+                                         : ((size_t)1 << 20); /* aim: the ceiling */
         size_t kv_bytes = want_pos * kv_per_pos;
         if (kv_bytes > remain / 2) {
             kv_bytes = remain / 2;
@@ -1138,7 +1153,10 @@ extern "C" K3Gpu *k3_gpu_open(K3Engine *eng, const K3Cfg *cfg, const K3St *st,
                               const int *mla_slot, int n_mla,
                               int dev, double vram_gb, char *err, size_t errsz)
 {
-    (void)eng;
+    /* The engine's context ceiling bounds the device KV arena: without it the
+     * backend would reserve for the model's full 1M context (27.6 GB on the real
+     * dims) even when the serve is capped far lower via --max-positions. */
+    const int max_pos = eng ? k3_engine_max_positions(eng) : 0;
     int nd = 0;
     if (cudaGetDeviceCount(&nd) != cudaSuccess || dev < 0 || dev >= nd) {
         snprintf(err, errsz, "CUDA device %d not available (%d visible)", dev, nd);
@@ -1153,6 +1171,7 @@ extern "C" K3Gpu *k3_gpu_open(K3Engine *eng, const K3Cfg *cfg, const K3St *st,
     g->dev = dev; g->cfg = cfg; g->st = st; g->trunk = trunk; g->hcache = cache;
     g->mb = mb; g->lay = lay; g->n_layers = n_layers;
     g->mla_slot = mla_slot; g->n_mla = n_mla;
+    g->max_pos = max_pos;
     g->Tbuf = 512;                       /* matches the engine's default chunk */
     if (k3g_open_impl(g, vram_gb, err, errsz) != 0) {
         k3_gpu_close(g);
@@ -1288,17 +1307,20 @@ static int k3g_moe_layer(K3Gpu *g, K3GLayer *gl, int L, int T)
             return -1;
         }
 
-        /* down-project to the latent, batched expert matvecs, weighted sum */
+        /* down-project to the latent, batched expert matvecs, weighted sum.
+         * w1/w3 share the latent z (xstride 0); w2 reads EACH expert's own SiTU
+         * activation (xstride I) - see the kernel comment for why that distinction
+         * is load bearing. */
         mm_(g, g->zl, LT, xt, w->down, w->wdt, E, LT, 1);
         k3g_mxfp4_gather<<<dim3(I, c->topk), 128, 128 * sizeof(float), g->cs>>>(
-            g->gu, g->zl, g->d_qptr, 0 /* w1 */, LT, I, K3_MXFP4_GROUP);
+            g->gu, g->zl, 0, g->d_qptr, 0 /* w1 */, LT, I, K3_MXFP4_GROUP);
         k3g_mxfp4_gather<<<dim3(I, c->topk), 128, 128 * sizeof(float), g->cs>>>(
-            g->gu + (size_t)c->topk * I, g->zl, g->d_qptr, 2 /* w3 */, LT, I,
+            g->gu + (size_t)c->topk * I, g->zl, 0, g->d_qptr, 2 /* w3 */, LT, I,
             K3_MXFP4_GROUP);
         k3g_situ_banks<<<dim3(grid1(I, 256), c->topk), 256, 0, g->cs>>>(
             g->act, g->gu, g->gu + (size_t)c->topk * I, I, c->situ_b1, c->situ_b2);
         k3g_mxfp4_gather<<<dim3(LT, c->topk), 128, 128 * sizeof(float), g->cs>>>(
-            g->edn, g->act, g->d_qptr, 1 /* w2 */, I, LT, K3_MXFP4_GROUP);
+            g->edn, g->act, I, g->d_qptr, 1 /* w2 */, I, LT, K3_MXFP4_GROUP);
 
         float *acct = g->accl + (size_t)t * LT;
         K3_CUDA_WARN(cudaMemsetAsync(acct, 0, (size_t)LT * sizeof(float), g->cs));
@@ -1354,6 +1376,19 @@ extern "C" int k3_gpu_forward(K3Gpu *g, const int *ids, const float *rows, int T
     }
     K3_CUDA_CHECK(cudaMemsetAsync(g->br, 0,
                                   (size_t)T * maxb * E * sizeof(float), g->cs));
+
+    /* K3_DEBUG_LAYERS: mirror of the engine's per-layer digest (last position's
+     * hidden state, stderr, same format), so tools/gpu_conform.sh can bisect a
+     * CPU-vs-GPU divergence to one layer in one run. */
+    const int dbg = getenv("K3_DEBUG_LAYERS") != NULL;
+    float dbg4[4];
+    if (dbg) {
+        K3_CUDA_CHECK(cudaMemcpyAsync(dbg4, g->h + (size_t)(T - 1) * E,
+                                      sizeof dbg4, cudaMemcpyDeviceToHost, g->cs));
+        K3_CUDA_CHECK(cudaStreamSynchronize(g->cs));
+        fprintf(stderr, "[dbg] embed  h[-1] = %+.6e %+.6e %+.6e %+.6e\n",
+                dbg4[0], dbg4[1], dbg4[2], dbg4[3]);
+    }
 
     const size_t TE = (size_t)T * E;
     int nb = 0;
@@ -1523,6 +1558,13 @@ extern "C" int k3_gpu_forward(K3Gpu *g, const int *ids, const float *rows, int T
         k3g_add<<<grid1(TE, 256), 256, 0, g->cs>>>(g->pref, g->tmp, TE);
         K3_CUDA_CHECK(cudaMemcpyAsync(g->h, g->pref, TE * sizeof(float),
                                       cudaMemcpyDeviceToDevice, g->cs));
+        if (dbg) {
+            K3_CUDA_CHECK(cudaMemcpyAsync(dbg4, g->h + (size_t)(T - 1) * E,
+                                          sizeof dbg4, cudaMemcpyDeviceToHost, g->cs));
+            K3_CUDA_CHECK(cudaStreamSynchronize(g->cs));
+            fprintf(stderr, "[dbg] L%-4d  h[-1] = %+.6e %+.6e %+.6e %+.6e\n",
+                    L, dbg4[0], dbg4[1], dbg4[2], dbg4[3]);
+        }
     }
 
     if (logits) {

@@ -40,7 +40,7 @@ jobs:
         run: make portable CC=${{ matrix.cc }} -j"$(nproc)"
 
       - name: Build tests
-        run: make CC=${{ matrix.cc }} bin/test_ops bin/test_cache bin/test_st bin/test_cfg bin/test_tok bin/k3_model -j"$(nproc)"
+        run: make CC=${{ matrix.cc }} bin/test_ops bin/test_cache bin/test_st bin/test_cfg bin/test_tok bin/k3_model bin/test_chat bin/test_vit bin/test_server -j"$(nproc)"
 
       - name: Op kernels
         run: ./bin/test_ops tests/fixtures/ops
@@ -60,6 +60,18 @@ jobs:
       # all match a reference implementation exactly on the tiny oracle model.
       - name: Full-model oracle gates
         run: ./bin/k3_model tests/fixtures
+
+      - name: XTML chat template
+        run: ./bin/test_chat tests/fixtures/chat
+
+      - name: Vision tower (MoonViT-V2)
+        run: ./bin/test_vit tests/fixtures/vit
+
+      - name: Serving layer (HTTP + Anthropic/OpenAI APIs)
+        run: ./bin/test_server tests/fixtures/chat
+
+      - name: Server binary links
+        run: make serve CC=${{ matrix.cc }} -j"$(nproc)"
 
   # Warnings are defects here. The engine does arithmetic on `const void *` weight
   # pointers, where a missing -Wpointer-arith silently strides by one byte.
@@ -99,6 +111,23 @@ jobs:
           ./bin/test_st tests/fixtures/st "$RUNNER_TEMP/idx.json" \
             plain.f32.2d plain.bf16.1d tricky.f16.1d packed.u8.2d scalar.f32 second.shard.f32
           ./bin/k3_model tests/fixtures
+
+  # The CUDA backend must compile for both target architectures (A100 sm_80, L40/L40S
+  # sm_89). CI has no GPU, so it compiles the kernels but does not run them; numeric
+  # conformance is checked by tools/gpu_conform.sh on a machine with a device. This
+  # guards against a device-side build break landing unnoticed on a CPU-only CI.
+  cuda-compile:
+    name: CUDA backend compiles (sm_80 + sm_89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install CUDA toolkit
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nvidia-cuda-toolkit libomp-dev
+          nvcc --version
+      - name: Compile the backend for both archs
+        run: make gpu-check
 
   # The tokenizer is portable C99 and must agree with the reference implementation
   # token-for-token. A tokenizer that is merely "close" corrupts every prompt silently.

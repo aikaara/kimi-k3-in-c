@@ -80,9 +80,15 @@ TRUNK_DIR = "/trunk"
     cpu=32,
     memory=196608,
     ephemeral_disk=1_900_000,
-    # Keep one warm instance: a cold start pays ~25 min of localisation plus the
-    # load. Scale-out economics and the snapshot path are in docs/GPU.md.
+    # EXACTLY one instance: warm (a cold start pays ~25 min of localisation plus
+    # the load) and CAPPED. Without max_containers, queued requests during the long
+    # warmup make the autoscaler stack additional A100 containers - each of which
+    # pays its own 25-minute localisation before it could serve anything (observed:
+    # 5 pending containers within 15 minutes of the first deploy). One engine, one
+    # sequence at a time is this server's design; scale-out is a deliberate act,
+    # not an autoscaler reflex. Scale-out economics are in docs/GPU.md.
     min_containers=int(os.environ.get("K3_MIN_CONTAINERS", "1")),
+    max_containers=int(os.environ.get("K3_MAX_CONTAINERS", "1")),
 )
 @modal.web_server(port=PORT, startup_timeout=60 * 50)
 def serve():

@@ -34,16 +34,31 @@ APP_NAME = "kimi-k3"
 GPU = os.environ.get("K3_GPU", "A100-80GB")   # "A100-80GB" or "L40S"
 PORT = 8399
 
-# The GPU image: build the CUDA backend from the repo via the deploy Dockerfile.
-# Run `modal` commands from the REPO ROOT so the build context ('.') is the repo.
-image = modal.Image.from_dockerfile(
-    "deploy/Dockerfile",
-    context_dir=".",
-    gpu=GPU,  # build for the arch we will run on
+# The GPU image: the same proven block the conformance and first-light apps use.
+# CFLAGS passed EXPLICITLY: Modal's builder exports CFLAGS=-g0, which would defeat
+# the Makefile's `?=` defaults and strip -fopenmp (and with it the expert prefetch
+# parallelism). NOTE: no conditional Modal objects anywhere in this module - a
+# conditional that evaluates differently local vs in-container makes Modal count a
+# different number of function dependencies on each side and refuse to run.
+image = (
+    modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
+    .apt_install("build-essential", "make")
+    .pip_install("numpy")
+    .add_local_dir(
+        ".", "/opt/k3", copy=True,
+        ignore=[".git", ".claude", ".env", "bin", "build", "build_cmake",
+                "docs/images", "docs/kimi-k3-tech-report.pdf", "__pycache__"],
+    )
+    .run_commands(
+        "cd /opt/k3 && make gpu CFLAGS='-O3 -std=gnu99 -Wall -Wextra "
+        "-Wpointer-arith -Wshadow -Wvla -Wno-unused-parameter -mavx2 -mfma "
+        "-fopenmp -ffp-contract=off'",
+    )
 )
 
-# Model + packed trunk live in persistent volumes you stage once (stage_model below,
-# or `modal volume put`). They are mounted read-only for serving.
+# The model lives in a persistent volume you stage once (stage_model below). Serving
+# is TRUNKLESS by design (split-brain): the engine binds the trunk resident in host
+# RAM and frees the device-owned prefix, so the packed-trunk volume is not mounted.
 model_vol = modal.Volume.from_name("kimi-k3-model", create_if_missing=True)
 trunk_vol = modal.Volume.from_name("kimi-k3-trunk", create_if_missing=True)
 
@@ -56,42 +71,59 @@ TRUNK_DIR = "/trunk"
 @app.function(
     image=image,
     gpu=GPU,
-    volumes={MODEL_DIR: model_vol, TRUNK_DIR: trunk_vol},
-    timeout=60 * 60,
-    # Keep one warm instance so the first-token load cost (pinning trunk layers into
-    # VRAM) is paid once, not per request.
-    min_containers=int(os.environ.get("K3_MIN_CONTAINERS", "0")),
-    secrets=[modal.Secret.from_name("kimi-k3", required_keys=[])]
-    if os.environ.get("K3_USE_SECRET")
-    else [],
+    volumes={MODEL_DIR: model_vol},
+    timeout=24 * 60 * 60,
+    # Split-brain resources: 32 cores for the CPU span's OpenMP kernels, 192 GB RAM
+    # for the host trunk + a ~100 GB expert cache, and local NVMe for the one-time
+    # model localisation (the FUSE volume caps a single stream at ~38 MB/s; local
+    # NVMe restores the engine's I/O design assumptions).
+    cpu=32,
+    memory=196608,
+    ephemeral_disk=1_900_000,
+    # Keep one warm instance: a cold start pays ~25 min of localisation plus the
+    # load. Scale-out economics and the snapshot path are in docs/GPU.md.
+    min_containers=int(os.environ.get("K3_MIN_CONTAINERS", "1")),
 )
-@modal.web_server(port=PORT, startup_timeout=60 * 30)
+@modal.web_server(port=PORT, startup_timeout=60 * 50)
 def serve():
-    # A packed trunk is optional; without it the engine loads the trunk resident,
-    # which will not fit in 80 GB, so we require it here and say so if it is absent.
-    have_trunk = os.path.isdir(TRUNK_DIR) and os.listdir(TRUNK_DIR)
+    import shutil
+    import subprocess
+    import time
+
+    # ---- localise the model to NVMe (one-time per container) ----
+    local_model = "/tmp/model"
+    model_dir = MODEL_DIR
+    if shutil.disk_usage("/tmp").free / 1e9 > 1_600:
+        t0 = time.time()
+        os.makedirs(local_model, exist_ok=True)
+        r = subprocess.run(
+            f"ls {MODEL_DIR} | xargs -P 16 -I{{}} cp -r {MODEL_DIR}/{{}} {local_model}/",
+            shell=True)
+        if r.returncode == 0:
+            model_dir = local_model
+            print(f"localised model to NVMe in {time.time()-t0:.0f}s", flush=True)
+        else:
+            print("localise failed; serving from the volume (slow)", flush=True)
+
     cmd = [
-        "k3-serve", MODEL_DIR,
-        "--tok", MODEL_DIR,
+        "/opt/k3/bin/k3-serve", model_dir,
+        "--tok", model_dir,
         "--gpu", "0",
-        "--vram-gb", os.environ.get("K3_VRAM_GB", "0"),
+        "--vram-gb", os.environ.get("K3_VRAM_GB", "76"),
+        "--cache-gb", os.environ.get("K3_CACHE_GB", "100"),
         "--kv", "latent",
+        "--max-positions", os.environ.get("K3_MAX_POSITIONS", "8192"),
         "--host", "0.0.0.0",
         "--port", str(PORT),
     ]
-    if have_trunk:
-        cmd += ["--trunk", TRUNK_DIR]
-    else:
-        print("WARNING: no packed trunk at", TRUNK_DIR,
-              "- the resident trunk will not fit in 80 GB. Stage a packed trunk "
-              "(scripts/pack-trunk.sh) into the kimi-k3-trunk volume.")
     if os.environ.get("K3_API_KEY"):
         cmd += ["--api-key", os.environ["K3_API_KEY"]]
     if os.environ.get("K3_VISION"):
         cmd += ["--vision"]
-    print("launching:", " ".join(cmd))
-    # web_server expects the process to bind PORT and keep running; exec replaces us.
-    os.execvp(cmd[0], cmd)
+    print("launching:", " ".join(cmd), flush=True)
+    # web_server expects the process to bind PORT and keep running. No exec: keep
+    # this wrapper alive as the container's entrypoint parent.
+    subprocess.Popen(cmd)
 
 
 @app.function(

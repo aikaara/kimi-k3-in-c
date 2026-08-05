@@ -1467,10 +1467,15 @@ extern "C" int k3_gpu_forward(K3Gpu *g, const int *ids, const float *rows, int T
 
     const size_t TE = (size_t)T * E;
     int nb = 0;
-    for (int L = 0; L < g->n_layers; L++) {
+    /* THE SPAN, not n_layers. Running past it would execute the engine's CPU
+     * layers a second time on the device - both halves of the split-brain doing
+     * the same layers is precisely the bug the forced-mid-split conformance leg
+     * exists to catch (and did). */
+    const int span = k3_gpu_layers(g);
+    for (int L = 0; L < span; L++) {
         K3GLayer *gl = k3g_layer(g, L);
         if (!gl) return -1;
-        if (L + 1 < g->n_layers && !g->L[L + 1].resident && g->trunk)
+        if (L + 1 < span && !g->L[L + 1].resident && g->trunk)
             k3_trunk_prefetch(g->trunk, L + 1);
 
         const K3LayerW *w = &gl->lay;

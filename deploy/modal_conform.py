@@ -63,17 +63,25 @@ def conform(debug: bool = False) -> int:
     if debug:
         env["K3_DEBUG_LAYERS"] = "1"      # per-layer CPU/GPU digests to stderr
     steps = [
-        ["nvidia-smi", "-L"],
-        ["./bin/k3", "--list-gpus"],
-        ["python3", "tools/make_conform_model.py", "/tmp/conform_model"],
+        (None, ["nvidia-smi", "-L"]),
+        (None, ["./bin/k3", "--list-gpus"]),
+        (None, ["python3", "tools/make_conform_model.py", "/tmp/conform_model"]),
         # Tiny model: a small expert-cache budget (the default 64 GB would build a
         # 39M-slot LRU for 1.6 KB experts) and a modest VRAM budget.
-        ["tools/gpu_conform.sh", "/tmp/conform_model",
-         "--cache-gb", "0.01", "--vram-gb", "8"],
+        # Leg 1: full device span (crossing after the last layer).
+        (None, ["tools/gpu_conform.sh", "/tmp/conform_model",
+                "--cache-gb", "0.01", "--vram-gb", "8"]),
+        # Leg 2: FORCED MID-STACK SPLIT - the hybrid is a third numeric pipeline
+        # (GPU prefix, CPU suffix), so it gets its own gate: 3 of 6 layers on the
+        # device puts MoE and MLA layers on BOTH sides of the crossing.
+        ({"K3_GPU_LAYERS": "3"},
+         ["tools/gpu_conform.sh", "/tmp/conform_model",
+          "--cache-gb", "0.01", "--vram-gb", "8"]),
     ]
-    for cmd in steps:
-        print(f"\n=== {' '.join(cmd)} ===", flush=True)
-        r = subprocess.run(cmd, cwd="/opt/k3", env=env)
+    for extra, cmd in steps:
+        label = (f"[{' '.join(f'{k}={v}' for k, v in extra.items())}] " if extra else "")
+        print(f"\n=== {label}{' '.join(cmd)} ===", flush=True)
+        r = subprocess.run(cmd, cwd="/opt/k3", env=dict(env, **(extra or {})))
         if r.returncode != 0:
             print(f"FAILED (exit {r.returncode})", flush=True)
             return r.returncode

@@ -637,7 +637,13 @@ struct K3Gpu {
     K3GSlot *e_slot;
     int32_t *e_slot_of;
     uint64_t e_clock;
-    unsigned char *e_stage;      /* pinned staging, one expert                    */
+    unsigned char *e_stage;      /* pinned staging fallback, one expert           */
+    int e_arena_reg;             /* host cache arena page-locked: uploads go
+                                  * DIRECTLY from the cache slot, no memcpy, async
+                                  * on the upload stream. The K3ExpertSrc contract
+                                  * (slots pinned until the token completes) is
+                                  * what makes the zero-copy read safe.           */
+    cudaEvent_t e_fence, e_done; /* order uploads vs compute without a sync       */
     K3GQPtr *d_qptr;
     K3GQPtr *h_qptr;             /* pinned mirror                                 */
     K3ExpertRef *e_ref;          /* [n_layers*n_experts] geometry cache (lazy)    */
@@ -790,18 +796,28 @@ static int k3g_expert_get(K3Gpu *g, int layer, int expert, K3GQPtr out[3])
         if (g->hcache->src.get(&g->hcache->src, layer, expert, &q) != 0) return -1;
         const unsigned char *base = q.p1 - ref->m[0].p_off;
         if ((int64_t)g->e_slot_bytes < ref->nbytes) return -1;
-        /* ... and a pinned bounce buffer carries them to the device. The extra copy
-         * costs ~2 GB/s of the 17.55 MB against a pageable-memory async copy that
-         * would silently serialise; docs/GPU.md discusses registering the host cache
-         * arena instead once its slot recycling is upload-aware. */
-        memcpy(g->e_stage, base, (size_t)ref->nbytes);
         unsigned char *dst = g->e_arena + (size_t)slot * g->e_slot_bytes;
-        if (cudaMemcpyAsync(dst, g->e_stage, (size_t)ref->nbytes,
-                            cudaMemcpyHostToDevice, g->cs) != cudaSuccess) return -1;
-        /* The stage is reused by the NEXT miss, so the copy must land first. This
-         * sync serialises expert uploads with compute; overlapping them needs a
-         * ring of stages and is the first thing to fix when profiling shows it. */
-        if (cudaStreamSynchronize(g->cs) != cudaSuccess) return -1;
+        if (g->e_arena_reg) {
+            /* Zero-copy path: the arena is page-locked, so the upload streams
+             * straight from the cache slot on the UPLOAD stream and overlaps
+             * whatever the compute stream is doing. Two orderings carry safety:
+             * the caller fenced us behind cs before this layer's misses (a victim
+             * slot may still be read by earlier queued kernels), and the caller
+             * makes cs wait on e_done after the last miss (kernels must not read a
+             * slot mid-upload). The HOST slot cannot recycle under the async read:
+             * the cache pins the token's top-k until the token completes. */
+            if (cudaMemcpyAsync(dst, base, (size_t)ref->nbytes,
+                                cudaMemcpyHostToDevice, g->us) != cudaSuccess)
+                return -1;
+        } else {
+            /* Fallback: bounce through the one pinned stage, which forces a sync
+             * per miss so the stage can be reused. Slow and always correct. */
+            memcpy(g->e_stage, base, (size_t)ref->nbytes);
+            if (cudaMemcpyAsync(dst, g->e_stage, (size_t)ref->nbytes,
+                                cudaMemcpyHostToDevice, g->cs) != cudaSuccess)
+                return -1;
+            if (cudaStreamSynchronize(g->cs) != cudaSuccess) return -1;
+        }
         g->e_slot[slot].key = key;
         g->e_slot_of[key] = slot;
     }
@@ -1032,7 +1048,16 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
             return -1;
         }
         g->e_slot_bytes = ref->nbytes;
-        int nslot = (int)((int64_t)(remain / 4) / g->e_slot_bytes);
+        /* SMALL by design, not an oversight. The repo's measured expert-retention
+         * ladder (docs/PERFORMANCE.md) shows LRU retention is ~0% below a ~36 GB
+         * knee - the router is trained flat, so a few-GB device LRU holds nothing a
+         * token will reuse. Every HBM byte spent here is a byte not spent pinning a
+         * trunk layer, and pinned layers pay off deterministically (k3_trunk.h's
+         * anti-LRU argument, one level up). So: 4x the per-token top-k as working
+         * space + a little churn margin, and the pinned-layer count eats the rest.
+         * The real expert-cache lever is the HOST cache's replacement policy
+         * (measured Belady headroom is ~35 points over LRU); see docs/GPU.md. */
+        int nslot = 4 * c->topk + 16;
         if (nslot < c->topk + 1) nslot = c->topk + 1;
         g->e_nslot = nslot;
         if (cudaMalloc((void **)&g->e_arena,
@@ -1049,6 +1074,21 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
         memset(g->e_slot_of, -1,
                (size_t)g->n_layers * c->n_experts * sizeof(int32_t));
         K3_CUDA_CHECK(cudaMallocHost((void **)&g->e_stage, (size_t)g->e_slot_bytes));
+        K3_CUDA_CHECK(cudaEventCreateWithFlags(&g->e_fence, cudaEventDisableTiming));
+        K3_CUDA_CHECK(cudaEventCreateWithFlags(&g->e_done, cudaEventDisableTiming));
+        /* Page-lock the HOST expert cache arena so misses upload straight out of the
+         * cache slot: no bounce memcpy (measured ~2.5 ms per 17.55 MB expert - 40 ms
+         * per MoE layer worth of pure copying), and the copy runs async on the
+         * upload stream. Best effort: registration of tens of GB can be refused
+         * (locked-memory limits); the pinned-stage bounce below stays as fallback. */
+        if (g->hcache->arena &&
+            cudaHostRegister(g->hcache->arena,
+                             (size_t)g->hcache->nslot * g->hcache->slot_bytes,
+                             cudaHostRegisterDefault) == cudaSuccess)
+            g->e_arena_reg = 1;
+        else
+            fprintf(stderr, "k3_gpu: could not page-lock the host expert cache; "
+                            "expert uploads will bounce through staging\n");
         used += (size_t)nslot * g->e_slot_bytes;
         remain = budget > used ? budget - used : 0;
     }
@@ -1075,6 +1115,23 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
             if (nb <= 0 || (size_t)nb + k3_bind_widen_bytes(c) > left) break;
             left -= (size_t)nb + k3_bind_widen_bytes(c);
             npin++;
+        }
+    }
+    /* K3_GPU_LAYERS caps the device span below what VRAM would allow. Exists for
+     * the conformance gate: the tiny model fits entirely in HBM, so without this
+     * the hybrid crossing would only ever be exercised AFTER the last layer;
+     * forcing a mid-stack split makes the gate cover a crossing with MoE and MLA
+     * layers on both sides. Also usable to give the CPU span more layers when the
+     * host is the faster side. */
+    {
+        const char *ov = getenv("K3_GPU_LAYERS");
+        if (ov) {
+            const int v = atoi(ov);
+            if (v >= 0 && v < npin) {
+                fprintf(stderr, "k3_gpu: K3_GPU_LAYERS=%d caps the device span "
+                                "(VRAM would allow %d)\n", v, npin);
+                npin = v;
+            }
         }
     }
     g->npin = npin;
@@ -1138,10 +1195,10 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
         }
     }
 
-    fprintf(stderr, "k3_gpu: device %d | budget %.1f GB | %d/%d layers pinned | "
-            "expert cache %d slots (%.1f GB) | KV %d positions (%.1f GB, latent "
-            "bf16)\n",
-            g->dev, budget / 1e9, g->npin, g->n_layers,
+    fprintf(stderr, "k3_gpu: device %d | budget %.1f GB | split-brain: layers 0-%d "
+            "on GPU (HBM), %d-%d on CPU (host RAM) | expert cache %d slots "
+            "(%.1f GB) | KV %d positions (%.1f GB, latent bf16)\n",
+            g->dev, budget / 1e9, g->npin - 1, g->npin, g->n_layers - 1,
             g->e_nslot, (double)g->e_nslot * g->e_slot_bytes / 1e9,
             g->kv_cap, (double)g->kv_cap * kv_per_pos / 1e9);
     return 0;
@@ -1283,9 +1340,18 @@ static int k3g_moe_layer(K3Gpu *g, K3GLayer *gl, int L, int T)
         }
 
         /* Warm the whole top-k in the HOST cache first (overlapped disk reads),
-         * then pull each expert into the device cache. */
+         * then pull each expert into the device cache. Upload ordering: the upload
+         * stream must not clobber a victim slot that earlier QUEUED kernels still
+         * read, so it waits a fence recorded on the compute stream; and the compute
+         * stream must not read a slot mid-upload, so after the misses it waits the
+         * e_done event. No synchronize anywhere: misses for this layer pipeline
+         * back-to-back on the PCIe engine while the compute stream drains. */
         if (g->hcache->src.getmany)
             g->hcache->src.getmany(&g->hcache->src, L, idx, c->topk);
+        if (g->e_arena_reg) {
+            cudaEventRecord(g->e_fence, g->cs);
+            cudaStreamWaitEvent(g->us, g->e_fence, 0);
+        }
         for (int j = 0; j < c->topk; j++) {
             K3GQPtr m[3];
             if (k3g_expert_get(g, L, idx[j], m) != 0) {
@@ -1299,6 +1365,10 @@ static int k3g_moe_layer(K3Gpu *g, K3GLayer *gl, int L, int T)
             g->h_qptr[j * 3 + 0] = m[0];
             g->h_qptr[j * 3 + 1] = m[1];
             g->h_qptr[j * 3 + 2] = m[2];
+        }
+        if (g->e_arena_reg) {
+            cudaEventRecord(g->e_done, g->us);
+            cudaStreamWaitEvent(g->cs, g->e_done, 0);
         }
         if (cudaMemcpyAsync(g->d_qptr, g->h_qptr,
                             3 * (size_t)c->topk * sizeof(K3GQPtr),
@@ -1347,8 +1417,13 @@ static int k3g_moe_layer(K3Gpu *g, K3GLayer *gl, int L, int T)
 
 /* ---- the forward --------------------------------------------------------------- */
 
+extern "C" int k3_gpu_layers(const K3Gpu *g)
+{
+    return g->npin < g->n_layers ? g->npin : g->n_layers;
+}
+
 extern "C" int k3_gpu_forward(K3Gpu *g, const int *ids, const float *rows, int T,
-                              float *logits, int *cached)
+                              float *h_out, float *br_out, int *nb_out, int *cached)
 {
     const K3Cfg *c = g->cfg;
     const int E = c->hidden, H = c->n_heads, P = c->kda_heads * c->kda_head_dim;
@@ -1567,32 +1642,20 @@ extern "C" int k3_gpu_forward(K3Gpu *g, const int *ids, const float *rows, int T
         }
     }
 
-    if (logits) {
-        const int lastt = T - 1;
-        if (g->d_out_res_norm && g->d_out_res_proj) {
-            k3g_fold1<<<grid1(E, 256), 256, 0, g->cs>>>(g->fold + 2 * E,
-                g->d_out_res_norm, g->d_out_res_proj, E);
-            for (int b = 0; b < nb; b++)
-                K3_CUDA_CHECK(cudaMemcpyAsync(
-                    g->dsrc + (size_t)b * E,
-                    g->br + ((size_t)lastt * maxb + b) * E,
-                    (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, g->cs));
-            K3_CUDA_CHECK(cudaMemcpyAsync(g->dsrc + (size_t)nb * E,
-                g->h + (size_t)lastt * E, (size_t)E * sizeof(float),
-                cudaMemcpyDeviceToDevice, g->cs));
-            k3g_attn_res<<<1, 256, (256 + (size_t)(nb + 1)) * sizeof(float), g->cs>>>(
-                g->h + (size_t)lastt * E, g->dsrc, g->fold + 2 * E, nb + 1, E,
-                c->rms_eps);
-        }
-        k3g_rmsnorm<<<1, 256, 256 * sizeof(float), g->cs>>>(g->hin, E,
-            g->h + (size_t)lastt * E, E, g->d_norm, E, c->rms_eps);
-        mm_(g, g->d_logits, c->vocab, g->hin, g->d_lm_head, g->mb->wdt, E,
-            c->vocab, 1);
-        K3_CUDA_CHECK(cudaMemcpyAsync(logits, g->d_logits,
-            (size_t)c->vocab * sizeof(float), cudaMemcpyDeviceToHost, g->cs));
-    }
+    /* ---- the crossing: hand the split-brain state to the host ----
+     * The engine finishes layers [span..n) on the CPU with the oracle-gated
+     * kernels, then does the model-level aggregator and the lm_head there. What
+     * crosses is the ACTIVATION state, not weights: h [T][E] plus the attn-res
+     * snapshot stack [T][maxb][E] and its count - ~290 KB per decode step against
+     * the ~64 GB/token of trunk weights the old design pushed the other way. */
+    K3_CUDA_CHECK(cudaMemcpyAsync(h_out, g->h, TE * sizeof(float),
+                                  cudaMemcpyDeviceToHost, g->cs));
+    K3_CUDA_CHECK(cudaMemcpyAsync(br_out, g->br,
+                                  (size_t)T * maxb * E * sizeof(float),
+                                  cudaMemcpyDeviceToHost, g->cs));
     K3_CUDA_CHECK(cudaStreamSynchronize(g->cs));
     K3_CUDA_CHECK(cudaGetLastError());
+    if (nb_out) *nb_out = nb;
 
     g->cached += T;
     if (cached) *cached = g->cached;

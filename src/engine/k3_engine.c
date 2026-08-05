@@ -295,30 +295,42 @@ static int fwd_(K3Engine *e, const int *ids, const float *rows, int T, int want_
 
     if (kv_grow_(e, e->cached + T) != 0) return -1;
 
+    /* SPLIT-BRAIN: with a GPU, layers [0..L0) run on the device out of HBM and the
+     * CPU finishes [L0..n) here with the oracle-gated kernels, from host-RAM trunk
+     * weights and the host expert cache. Only the ACTIVATION state crosses: h, the
+     * attn-res snapshot stack, and its count (~290 KB per decode step). The host has
+     * ~an-order-of-magnitude more memory bandwidth than the PCIe link the old design
+     * streamed 64 GB of weights across per token; moving the 28 KB activation to the
+     * weights is the whole optimisation. The host trunk pins layers lazily on first
+     * bind, so layers below L0 never occupy host RAM either. */
+    int nb = 0;
+    int L0 = 0;
 #ifdef K3_USE_CUDA
-    if (e->gpu)
-        return k3_gpu_forward(e->gpu, ids, rows, T, want_logits ? e->lg : NULL,
-                              &e->cached);
-#endif
-
-    for (int t = 0; t < T; t++) {
-        if (ids) k3_embed_row(e->h + (size_t)t * E, e->mb.embed, e->mb.wdt, ids[t], E);
-        else     memcpy(e->h + (size_t)t * E, rows + (size_t)t * E,
-                        (size_t)E * sizeof(float));
+    if (e->gpu) {
+        if (k3_gpu_forward(e->gpu, ids, rows, T, e->h, e->br, &nb, NULL) != 0)
+            return -1;
+        L0 = k3_gpu_layers(e->gpu);
     }
-
-    memset(e->br, 0, (size_t)T * maxb * E * sizeof(float));
+#endif
+    if (L0 == 0) {
+        for (int t = 0; t < T; t++) {
+            if (ids) k3_embed_row(e->h + (size_t)t * E, e->mb.embed, e->mb.wdt,
+                                  ids[t], E);
+            else     memcpy(e->h + (size_t)t * E, rows + (size_t)t * E,
+                            (size_t)E * sizeof(float));
+        }
+        memset(e->br, 0, (size_t)T * maxb * E * sizeof(float));
+    }
     /* K3_DEBUG_LAYERS: per-layer digest of the LAST position's hidden state, to
      * stderr, for CPU-vs-GPU bisection (tools/gpu_conform.sh). Same format as the
      * CUDA backend prints, so the first divergent layer is a diff away. */
     const int dbg = getenv("K3_DEBUG_LAYERS") != NULL;
-    if (dbg) {
+    if (dbg && L0 == 0) {
         const float *ht = e->h + (size_t)(T - 1) * E;
         fprintf(stderr, "[dbg] embed  h[-1] = %+.6e %+.6e %+.6e %+.6e\n",
                 ht[0], ht[1], ht[2], ht[3]);
     }
-    int nb = 0;
-    for (int L = 0; L < e->n_bound; L++) {
+    for (int L = L0; L < e->n_bound; L++) {
         if (e->use_trunk) {
             if (k3_trunk_bind(&e->trunk, c, L, &e->lay[L]) != 0) {
                 fprintf(stderr, "k3_engine: trunk bind failed at layer %d\n", L);
@@ -512,6 +524,22 @@ K3Engine *k3_engine_open(const K3EngineOpts *opts, char *err, size_t errsz)
                              e->o.use_gpu, e->o.vram_gb, err, errsz);
         if (!e->gpu) goto fail_cache;
         e->gpu_dev = e->o.use_gpu;
+        /* Split-brain, trunkless: the device owns layers [0..span) from its own
+         * uploads, so their host-resident copies are pure waste - on the real model
+         * that is ~45-55 GB of RAM the host expert cache can use instead. With a
+         * packed trunk the host binds lazily per layer and never loads the device's
+         * prefix in the first place, so there is nothing to free there. */
+        if (!e->use_trunk) {
+            const int span = k3_gpu_layers(e->gpu);
+            size_t freed = 0;
+            for (int L = 0; L < span && L < e->n_bound; L++) {
+                freed += e->lay[L].nbytes;
+                k3_bind_free(&e->lay[L]);
+            }
+            if (e->o.verbose && freed)
+                printf("split-brain: freed %.1f GB of host copies of the %d "
+                       "device-owned layers\n", (double)freed / 1e9, span);
+        }
 #else
         err_(err, errsz, "--gpu requested but this binary was built without CUDA; "
                          "rebuild with `make gpu` or -DK3_CUDA=ON");

@@ -41,11 +41,21 @@ K3Gpu *k3_gpu_open(K3Engine *eng, const K3Cfg *cfg, const K3St *st,
                    const int *mla_slot, int n_mla,
                    int dev, double vram_gb, char *err, size_t errsz);
 
-/* One forward over T new positions (ids XOR embedding rows, exactly one non-NULL).
- * Appends to the device KV cache and KDA state; when logits is non-NULL, writes the
- * LAST position's vocab logits to host. Advances *cached by T on success. */
+/* How many leading layers this context executes on the device: the HBM-resident
+ * prefix chosen by the VRAM planner at open. Layers beyond it are the ENGINE's
+ * business (the split-brain hybrid: the CPU finishes them from host RAM, where
+ * moving the 28 KB activation to the weights beats moving 64 GB of weights to the
+ * activation across PCIe). */
+int  k3_gpu_layers(const K3Gpu *g);
+
+/* One forward over T new positions (ids XOR embedding rows, exactly one non-NULL)
+ * through the device-resident layer prefix [0 .. k3_gpu_layers). Appends to the
+ * device KV cache and KDA state for those layers and hands the crossing state back
+ * to the host: h_out [T][hidden], br_out [T][maxb][hidden] (the attn-res snapshot
+ * stack, maxb = n_layers/attn_res_block + 2) and *nb_out. The engine continues from
+ * layer k3_gpu_layers on the CPU. Advances *cached by T on success. */
 int  k3_gpu_forward(K3Gpu *g, const int *ids, const float *rows, int T,
-                    float *logits, int *cached);
+                    float *h_out, float *br_out, int *nb_out, int *cached);
 
 /* New sequence: zero the device KDA/conv state and the KV position counter. */
 void k3_gpu_reset(K3Gpu *g);

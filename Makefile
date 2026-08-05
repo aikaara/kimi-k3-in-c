@@ -83,7 +83,7 @@ TOK_FILES  ?= $(HOME)/k3model
 
 # ---------------------------------------------------------------------------- targets --
 .PHONY: all test test-all bench portable debug asan ubsan format clean install help \
-        tok cfg ops cache st oracle weights-test serve gpu gpu-check _gpu_link
+        tok cfg ops cache st oracle weights-test serve gpu gpu-b300 gpu-check _gpu_link
 
 all: $(CLI_BIN)
 
@@ -102,7 +102,8 @@ $(SERVE_BIN): $(SERVER_OBJ) $(CHAT_OBJ) $(VIT_OBJ) $(ENGINE_OBJ) | $(BIN)
 # ------------------------------------------------------------------------- gpu ----
 # The CUDA backend. `make gpu` swaps the stub for src/gpu/k3_gpu.cu, sets K3_USE_CUDA,
 # and links the CLI and server with nvcc. It needs the CUDA toolkit; a plain `make`
-# stays CPU-only and needs nothing new. Compiled for sm_80 (A100) and sm_89 (L40/L40S).
+# stays CPU-only and needs nothing new. The default CUDA 12 build covers sm_80 (A100)
+# and sm_89 (L40/L40S). `make gpu-b300` uses CUDA 13.1's sm_103 target separately.
 NVCC     ?= nvcc
 GPU_ARCH ?= -gencode arch=compute_80,code=sm_80 -gencode arch=compute_89,code=sm_89
 NVCCFLAGS ?= -O3 -std=c++14 -Xcompiler "-fopenmp -O3" $(GPU_ARCH)
@@ -117,6 +118,10 @@ gpu: | $(BIN)
 	    LDFLAGS="$(LDFLAGS) -L/usr/local/cuda/lib64 -lcudart -lstdc++" \
 	    _gpu_link
 
+## gpu-b300: CUDA 13.1 build for one Blackwell Ultra B300 (sm_103)
+gpu-b300:
+	$(MAKE) gpu GPU_ARCH="-gencode arch=compute_103,code=sm_103"
+
 # Internal: link the CPU objects + the compiled CUDA object into both binaries.
 _gpu_link: $(ENGINE_OBJ) $(SERVER_OBJ) $(CHAT_OBJ) $(VIT_OBJ) | $(BIN)
 	$(CC) $(CFLAGS) $(INCLUDES) $(CLI_SRC) $(ENGINE_OBJ) $(ENGINE_EXTRA) \
@@ -124,12 +129,12 @@ _gpu_link: $(ENGINE_OBJ) $(SERVER_OBJ) $(CHAT_OBJ) $(VIT_OBJ) | $(BIN)
 	$(CC) $(CFLAGS) $(INCLUDES) $(SERVER_OBJ) $(CHAT_OBJ) $(VIT_OBJ) $(ENGINE_OBJ) \
 	    $(ENGINE_EXTRA) -o $(SERVE_BIN) $(LDFLAGS) -lpthread
 
-## gpu-check: compile the CUDA backend for both target archs WITHOUT a GPU (CI gate)
+## gpu-check: compile the CUDA-12 target archs WITHOUT a GPU (CI gate)
 gpu-check:
 	@mkdir -p $(BUILD)/gpu
 	$(NVCC) $(NVCCFLAGS) -DK3_USE_CUDA $(INCLUDES) -c src/gpu/k3_gpu.cu \
 	    -o $(BUILD)/gpu/k3_gpu.o
-	@echo "CUDA backend compiles for sm_80 and sm_89"
+	@echo "CUDA backend compiles for sm_80 and sm_89 (gpu-b300 uses CUDA 13.1)"
 
 $(BIN):
 	@mkdir -p $(BIN)

@@ -3,8 +3,8 @@
  * k3_gpu.h - the CUDA backend's public face.
  *
  * WHAT THE GPU PATH IS
- *   The same engine with the per-token arithmetic moved to one NVIDIA GPU (A100 and
- *   L40/L40S are the tested targets: sm_80 and sm_89). The design mirrors the CPU
+ *   The same engine with the per-token arithmetic moved to one NVIDIA GPU (A100,
+ *   L40/L40S, and B300: sm_80, sm_89, and sm_103). The design mirrors the CPU
  *   engine's memory discipline exactly, because the problem is the same one 80 GB of
  *   HBM cannot hold a 113.49 GB resident set any more than 8 GB of RAM could:
  *

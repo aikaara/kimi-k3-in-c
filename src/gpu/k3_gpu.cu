@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * k3_gpu.cu - the CUDA backend: the same engine, with the per-token arithmetic on
- * one NVIDIA GPU. Targets sm_80 (A100) and sm_89 (L40/L40S); see docs/GPU.md for the
- * modelled throughput of each and for what this backend deliberately is not (a
- * multi-GPU tensor-parallel runtime).
+ * one NVIDIA GPU. Targets sm_80 (A100), sm_89 (L40/L40S), and sm_103 (B300, built
+ * separately with CUDA 13.1); see docs/GPU.md for the modelled throughput.
  *
  * DESIGN, in one paragraph
  *   VRAM gets the same treatment RAM got on the CPU: a dial, not a floor. The budget
@@ -634,8 +633,10 @@ struct K3Gpu {
     unsigned char *e_arena;
     int64_t e_slot_bytes;
     int     e_nslot;
+    int     e_hot_slots;         /* protected profile tier; remainder transient */
     K3GSlot *e_slot;
     int32_t *e_slot_of;
+    int32_t *e_rank;             /* profile rank by key, -1 when unprofiled      */
     uint64_t e_clock;
     unsigned char *e_stage;      /* pinned staging fallback, one expert           */
     int e_arena_reg;             /* host cache arena page-locked: uploads go
@@ -784,11 +785,26 @@ static int k3g_expert_get(K3Gpu *g, int layer, int expert, K3GQPtr out[3])
     }
     int slot = g->e_slot_of[key];
     if (slot < 0) {
+        /* A supplied workload profile splits HBM into two independent pools.
+         * Top-ranked experts enter the protected pool and, because there are no
+         * more eligible keys than slots, converge to permanent residency. Cold and
+         * previously unseen routes churn only in the transient pool. Without a
+         * profile the range remains the original all-slot LRU. Exactness is
+         * unchanged: profile membership controls residence, never routing or math. */
+        int first = 0, limit = g->e_nslot;
+        if (g->e_rank) {
+            if (g->e_rank[key] >= 0 && g->e_rank[key] < g->e_hot_slots) {
+                limit = g->e_hot_slots;
+            } else {
+                first = g->e_hot_slots;
+            }
+        }
         uint64_t best = ~0ull; slot = -1;
-        for (int i = 0; i < g->e_nslot; i++) {
+        for (int i = first; i < limit; i++) {
             if (g->e_slot[i].key < 0) { slot = i; break; }
             if (g->e_slot[i].used_at < best) { best = g->e_slot[i].used_at; slot = i; }
         }
+        if (slot < 0) return -1;
         if (g->e_slot[slot].key >= 0) g->e_slot_of[g->e_slot[slot].key] = -1;
 
         /* the HOST cache produces the bytes (from RAM or disk) ... */
@@ -1037,6 +1053,26 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
         remain = budget > used ? budget - used : 0;
     }
 
+    /* Size the resident trunk before giving HBM to the expert cache. On 80 GB
+     * devices it cannot fit, so a small expert working set leaves the rest to the
+     * longest possible pinned prefix. On a 288 GB B300 the whole trunk fits and
+     * every byte after it should retain an expert. The old fixed 80-slot policy
+     * otherwise left roughly 165 GB of B300 HBM unused. */
+    size_t trunk_total = 0;
+    size_t maxbytes = 0;
+    for (int Lx = 0; Lx < g->n_layers; Lx++) {
+        const int64_t nb = k3_bind_layer_bytes(g->st, c, Lx);
+        if (nb <= 0) {
+            snprintf(err, errsz, "cannot size layer %d", Lx);
+            return -1;
+        }
+        trunk_total += (size_t)nb;
+        if ((size_t)nb > maxbytes) maxbytes = (size_t)nb;
+    }
+    if (g->trunk && (size_t)g->trunk->slot_bytes > maxbytes)
+        maxbytes = (size_t)g->trunk->slot_bytes;
+    g->ring_bytes = maxbytes;
+
     {
         /* Slot size from expert (first MoE layer, expert 0); at least topk+1 slots
          * so one token's working set can never evict itself (the same guarantee the
@@ -1048,17 +1084,23 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
             return -1;
         }
         g->e_slot_bytes = ref->nbytes;
-        /* SMALL by design, not an oversight. The repo's measured expert-retention
-         * ladder (docs/PERFORMANCE.md) shows LRU retention is ~0% below a ~36 GB
-         * knee - the router is trained flat, so a few-GB device LRU holds nothing a
-         * token will reuse. Every HBM byte spent here is a byte not spent pinning a
-         * trunk layer, and pinned layers pay off deterministically (k3_trunk.h's
-         * anti-LRU argument, one level up). So: 4x the per-token top-k as working
-         * space + a little churn margin, and the pinned-layer count eats the rest.
-         * The real expert-cache lever is the HOST cache's replacement policy
-         * (measured Belady headroom is ~35 points over LRU); see docs/GPU.md. */
-        int nslot = 4 * c->topk + 16;
-        if (nslot < c->topk + 1) nslot = c->topk + 1;
+        const int min_slots = 4 * c->topk + 16;
+        const size_t min_expert_bytes = (size_t)min_slots * g->e_slot_bytes;
+        size_t expert_bytes = min_expert_bytes;
+        if (remain > trunk_total + min_expert_bytes)
+            expert_bytes = remain - trunk_total;
+        /* Useful for leaving room to experiments with larger batch/KV buffers. The
+         * cap can only reduce the automatically safe allocation, never overcommit. */
+        const char *expert_cap = getenv("K3_GPU_EXPERT_GB");
+        if (expert_cap) {
+            const double gb = atof(expert_cap);
+            const size_t cap = gb > 0.0 ? (size_t)(gb * 1e9) : 0;
+            if (cap >= min_expert_bytes && cap < expert_bytes) expert_bytes = cap;
+        }
+        int nslot = (int)(expert_bytes / (size_t)g->e_slot_bytes);
+        const int all_experts = g->n_layers * c->n_experts;
+        if (nslot > all_experts) nslot = all_experts;
+        if (nslot < min_slots) nslot = min_slots;
         g->e_nslot = nslot;
         if (cudaMalloc((void **)&g->e_arena,
                        (size_t)nslot * g->e_slot_bytes) != cudaSuccess) {
@@ -1073,6 +1115,64 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
         for (int i = 0; i < nslot; i++) { g->e_slot[i].key = -1; g->e_slot[i].used_at = 0; }
         memset(g->e_slot_of, -1,
                (size_t)g->n_layers * c->n_experts * sizeof(int32_t));
+        /* A profile is intentionally explicit rather than silently learned from
+         * the request under test. Generate it from representative earlier traffic
+         * with tools/make_expert_profile.py. Invalid entries are rejected, and a
+         * requested-but-unreadable profile fails startup instead of quietly losing
+         * the throughput policy the operator asked for. */
+        const char *profile = getenv("K3_GPU_EXPERT_PROFILE");
+        if (profile && *profile) {
+            FILE *fp = fopen(profile, "r");
+            if (!fp) {
+                snprintf(err, errsz, "cannot open GPU expert profile %s", profile);
+                return -1;
+            }
+            const int nkey = g->n_layers * c->n_experts;
+            g->e_rank = (int32_t *)malloc((size_t)nkey * sizeof(int32_t));
+            if (!g->e_rank) {
+                fclose(fp);
+                snprintf(err, errsz, "oom");
+                return -1;
+            }
+            for (int i = 0; i < nkey; i++) g->e_rank[i] = -1;
+            char line[256];
+            int nrank = 0, lineno = 0, bad = 0;
+            while (fgets(line, sizeof line, fp)) {
+                lineno++;
+                if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+                int layer = -1, expert = -1;
+                unsigned long long count = 0;
+                char tail = 0;
+                if (sscanf(line, "%d %d %llu %c", &layer, &expert, &count, &tail) != 3 ||
+                    layer < 0 || layer >= g->n_layers ||
+                    expert < 0 || expert >= c->n_experts || count == 0) {
+                    snprintf(err, errsz, "bad GPU expert profile line %d", lineno);
+                    bad = 1;
+                    break;
+                }
+                const int key = layer * c->n_experts + expert;
+                if (g->e_rank[key] >= 0) {
+                    snprintf(err, errsz, "duplicate GPU expert profile key at line %d",
+                             lineno);
+                    bad = 1;
+                    break;
+                }
+                g->e_rank[key] = nrank++;
+            }
+            fclose(fp);
+            if (bad || nrank == 0) {
+                if (!bad) snprintf(err, errsz, "GPU expert profile is empty");
+                return -1;
+            }
+            /* One full token's working set plus churn margin cannot be captured by
+             * hot entries. It guarantees exact fallback even if every route is new. */
+            g->e_hot_slots = nslot - min_slots;
+            if (g->e_hot_slots > nrank) g->e_hot_slots = nrank;
+            if (g->e_hot_slots < 0) g->e_hot_slots = 0;
+            fprintf(stderr, "k3_gpu: profile %s protects %d hot experts; %d slots "
+                    "remain transient for cold/unseen routes\n", profile,
+                    g->e_hot_slots, nslot - g->e_hot_slots);
+        }
         K3_CUDA_CHECK(cudaMallocHost((void **)&g->e_stage, (size_t)g->e_slot_bytes));
         K3_CUDA_CHECK(cudaEventCreateWithFlags(&g->e_fence, cudaEventDisableTiming));
         K3_CUDA_CHECK(cudaEventCreateWithFlags(&g->e_done, cudaEventDisableTiming));
@@ -1081,14 +1181,20 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
          * per MoE layer worth of pure copying), and the copy runs async on the
          * upload stream. Best effort: registration of tens of GB can be refused
          * (locked-memory limits); the pinned-stage bounce below stays as fallback. */
-        if (g->hcache->arena &&
-            cudaHostRegister(g->hcache->arena,
-                             (size_t)g->hcache->nslot * g->hcache->slot_bytes,
+        const size_t host_arena_bytes = (size_t)g->hcache->nslot
+                                      * g->hcache->slot_bytes;
+        double register_gb = 64.0;
+        const char *register_cap = getenv("K3_GPU_HOST_REGISTER_GB");
+        if (register_cap) register_gb = atof(register_cap);
+        if (g->hcache->arena && register_gb > 0.0 &&
+            (double)host_arena_bytes <= register_gb * 1e9 &&
+            cudaHostRegister(g->hcache->arena, host_arena_bytes,
                              cudaHostRegisterDefault) == cudaSuccess)
             g->e_arena_reg = 1;
         else
-            fprintf(stderr, "k3_gpu: could not page-lock the host expert cache; "
-                            "expert uploads will bounce through staging\n");
+            fprintf(stderr, "k3_gpu: host expert cache %.1f GB is not page-locked "
+                    "(limit %.1f GB); expert uploads bounce through staging\n",
+                    (double)host_arena_bytes / 1e9, register_gb);
         used += (size_t)nslot * g->e_slot_bytes;
         remain = budget > used ? budget - used : 0;
     }
@@ -1097,23 +1203,15 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
     g->L = (K3GLayer *)calloc((size_t)g->n_layers, sizeof(K3GLayer));
     if (!g->L) { snprintf(err, errsz, "oom"); return -1; }
 
-    size_t maxbytes = 0;
-    for (int Lx = 0; Lx < g->n_layers; Lx++) {
-        int64_t nb = k3_bind_layer_bytes(g->st, c, Lx);
-        if (nb > 0 && (size_t)nb + k3_bind_widen_bytes(c) > maxbytes)
-            maxbytes = (size_t)nb + k3_bind_widen_bytes(c);
-    }
-    if (g->trunk && (size_t)g->trunk->slot_bytes > maxbytes)
-        maxbytes = (size_t)g->trunk->slot_bytes;
-    g->ring_bytes = maxbytes;
-
     int npin = 0;
-    {
+    if (remain >= trunk_total) {
+        npin = g->n_layers;
+    } else {
         size_t left = remain > 2 * g->ring_bytes ? remain - 2 * g->ring_bytes : 0;
         for (int Lx = 0; Lx < g->n_layers; Lx++) {
             const int64_t nb = k3_bind_layer_bytes(g->st, c, Lx);
-            if (nb <= 0 || (size_t)nb + k3_bind_widen_bytes(c) > left) break;
-            left -= (size_t)nb + k3_bind_widen_bytes(c);
+            if (nb <= 0 || (size_t)nb > left) break;
+            left -= (size_t)nb;
             npin++;
         }
     }
@@ -1195,6 +1293,66 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
         }
     }
 
+    /* Optional cold-start payment: fill the protected profile tier before the
+     * process binds its server socket. Reads are grouped so NVMe has queue depth,
+     * then the original packed MXFP4 bytes upload once. This can take minutes for
+     * ~160 GB, but removes the fill from the first user's latency. Synthetic gets
+     * are erased from request statistics and trace capture afterwards. */
+    if (g->e_rank && g->e_hot_slots > 0) {
+        const char *preload = getenv("K3_GPU_PROFILE_PRELOAD");
+        if (preload && atoi(preload) != 0) {
+            int loaded = 0;
+            for (int Lx = 0; Lx < g->n_layers; Lx++) {
+                int ids[K3_MAX_TOPK], nids = 0;
+                for (int ex = 0; ex < c->n_experts; ex++) {
+                    const int key = Lx * c->n_experts + ex;
+                    if (g->e_rank[key] < 0 || g->e_rank[key] >= g->e_hot_slots)
+                        continue;
+                    ids[nids++] = ex;
+                    if (nids == K3_MAX_TOPK) {
+                        if (g->hcache->src.getmany)
+                            g->hcache->src.getmany(&g->hcache->src, Lx, ids, nids);
+                        for (int j = 0; j < nids; j++) {
+                            K3GQPtr m[3];
+                            if (k3g_expert_get(g, Lx, ids[j], m) != 0) {
+                                snprintf(err, errsz, "preloading profile failed at L%d/e%d",
+                                         Lx, ids[j]);
+                                return -1;
+                            }
+                            loaded++;
+                        }
+                        nids = 0;
+                    }
+                }
+                if (nids) {
+                    if (g->hcache->src.getmany)
+                        g->hcache->src.getmany(&g->hcache->src, Lx, ids, nids);
+                    for (int j = 0; j < nids; j++) {
+                        K3GQPtr m[3];
+                        if (k3g_expert_get(g, Lx, ids[j], m) != 0) {
+                            snprintf(err, errsz, "preloading profile failed at L%d/e%d",
+                                     Lx, ids[j]);
+                            return -1;
+                        }
+                        loaded++;
+                    }
+                }
+                if ((Lx + 1) % 8 == 0 || Lx + 1 == g->n_layers)
+                    fprintf(stderr, "k3_gpu: profile preload %d/%d experts\n",
+                            loaded, g->e_hot_slots);
+            }
+            K3_CUDA_CHECK(cudaStreamSynchronize(g->us));
+            K3_CUDA_CHECK(cudaStreamSynchronize(g->cs));
+            k3_cache_reset_stats(g->hcache);
+            g->hcache->ntrace = 0;
+            memset(g->hcache->hist, 0,
+                   (size_t)g->hcache->n_layers * g->hcache->n_experts
+                       * sizeof(uint32_t));
+            fprintf(stderr, "k3_gpu: profile preload complete: %d exact MXFP4 experts\n",
+                    loaded);
+        }
+    }
+
     fprintf(stderr, "k3_gpu: device %d | budget %.1f GB | split-brain: layers 0-%d "
             "on GPU (HBM), %d-%d on CPU (host RAM) | expert cache %d slots "
             "(%.1f GB) | KV %d positions (%.1f GB, latent bf16)\n",
@@ -1268,7 +1426,8 @@ extern "C" void k3_gpu_close(K3Gpu *g)
     if (g->h_qptr) cudaFreeHost(g->h_qptr);
     if (g->h_scores) cudaFreeHost(g->h_scores);
     if (g->e_arena) cudaFree(g->e_arena);
-    free(g->e_slot); free(g->e_slot_of); free(g->e_ref); free(g->e_ref_ok);
+    free(g->e_slot); free(g->e_slot_of); free(g->e_rank);
+    free(g->e_ref); free(g->e_ref_ok);
     if (g->mb_blob) cudaFree(g->mb_blob);
     cudaFree(g->kv_lat); cudaFree(g->kv_rope);
     cudaFree(g->kstate);

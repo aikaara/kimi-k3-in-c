@@ -1,91 +1,100 @@
 # GPU backend
 
-The CUDA backend (`src/gpu/k3_gpu.cu`) runs the per-token arithmetic on one NVIDIA
-GPU. It is the same engine and the same memory discipline as the CPU path, one level
-up the memory hierarchy: VRAM is a dial, not a floor.
+The CUDA backend (`src/gpu/k3_gpu.cu`) executes the exact Kimi K3 checkpoint on one
+NVIDIA GPU. A plain `make` stays CPU-only.
 
-- Build: `make gpu` (or `cmake -DK3_CUDA=ON`). Targets **sm_80 (A100)** and
-  **sm_89 (L40/L40S)**. A plain `make` stays CPU-only.
-- Use: `k3 <model> --gpu 0 --vram-gb X` or `k3-serve <model> --gpu 0`.
-- Compile gate: `make gpu-check` compiles the backend for both archs with no device.
-  CI runs it; it does not execute kernels.
+- `make gpu`: CUDA 12, sm_80 (A100) and sm_89 (L40/L40S).
+- `make gpu-b300`: CUDA 13.1, native sm_103 (B300).
+- Run: `k3 <model> --gpu 0 --vram-gb X` or `k3-serve <model> --gpu 0`.
+- Numeric gate: `tools/gpu_conform.sh`; Modal B300 wrapper:
+  `uv run modal run deploy/modal_b300_conform.py`.
 
-## What it does
+## One-B300 layout
 
-| Concern | Mechanism |
-|---|---|
-| Weights too big for HBM | Pin as many dense trunk layers as the budget allows; stream the rest host→device through a double-buffered ring, layer *L+1* uploading under layer *L* on a second stream. |
-| Routed experts (1.45 TB) | A device-side MXFP4 LRU cache. Misses pull 17.55 MB from the host cache (which pulls from NVMe). Nibbles are expanded **inside** the matmul, never materialised. |
-| KV cache | The **compressed-latent** layout, bf16: ~27.6 KB/position across the 24 MLA layers, so 1M positions is ~28 GB instead of the 2.37 TB the expanded fp32 layout needs. This is what makes the model's full context reachable on one card. |
-| Weight binding | The CPU binder's contiguous per-layer blob is uploaded verbatim and every pointer is rebuilt as `dev + (host − host_base)`. No second binding logic to drift. |
+Modal currently exposes a single B300 with 287.4 GB visible HBM. With a 280 GB
+engine budget, allocation order is:
 
-## Numerics
+1. activations, recurrent state and compressed bf16 MLA KV;
+2. reserve all 113.49 GB of always-active bf16 trunk;
+3. give the remaining roughly 160 GB to packed MXFP4 experts.
 
-Not bit-identical to the CPU path: device reductions accumulate in fp32 where the CPU
-uses double, and the KV latent is bf16. The contract is **greedy-token equality plus
-logit tolerance** against the CPU oracle, checked by `tools/gpu_conform.sh` on a
-machine with a device. `make gpu-check` only proves it compiles.
+The earlier fixed 80-slot GPU cache left most of a B300 empty. The cache now expands
+to the budget after reserving the complete trunk. `K3_GPU_EXPERT_GB` can cap it.
 
-**This has now been run.** On an NVIDIA A100 80GB (Modal, `deploy/modal_conform.py`,
-2026-08-04), against a tiny random checkpoint with the real architecture and on-disk
-format (`tools/make_conform_model.py`): argmax match, max relative logit diff
-**2.2e-04** against a 1e-2 bar. The first execution campaign surfaced exactly one
-kernel bug — the batched MXFP4 down-projection multiplying every expert against
-expert 0's activation (see `k3g_mxfp4_gather`'s `xstride` comment) — found by the
-per-layer digest bisection (`K3_DEBUG_LAYERS`), which is left in for the next one.
+The optional `K3_GPU_EXPERT_PROFILE` is a ranked text file produced from an earlier
+representative routing trace:
 
-## Throughput: what to actually expect
-
-The original goal was **300–400 tokens/s** on an A100 or L40S. That number is
-reachable, but only as **aggregate throughput under batching**, and only with the
-active weights **resident in HBM**. Here is the arithmetic, so the target is a plan
-rather than a hope.
-
-**Single-sequence decode is bandwidth-bound.** One token activates ~104.2 B
-parameters: the 56.7 B always-active params (~113 GB at bf16) plus 16×92 routed
-experts (~25.8 GB at MXFP4). Reading ~114 GB from HBM once per token caps a **single
-stream** at, on an A100 (~2 TB/s HBM):
-
-```
-114 GB / 2 TB/s ≈ 57 ms/token  →  ~17 tok/s, single sequence, ALL weights resident
+```bash
+python3 tools/make_expert_profile.py trace.bin expert_profile.txt
+K3_GPU_EXPERT_PROFILE=expert_profile.txt ./bin/k3 ... --gpu 0
 ```
 
-An L40S (~0.86 TB/s, 48 GB) is lower still and cannot hold the resident set at all.
-So a lone request is tens of tokens per second, not hundreds — the matvecs are memory
-bound, and one sequence reads every active weight for one token of output.
+HBM is split into a protected hot pool and an 80-slot transient pool. A hot expert,
+once touched, cannot be evicted by cold traffic. Cold and previously unseen experts
+still load and execute with their original checkpoint bytes, so the profile changes
+residency only—not routing, weights or output. Invalid or missing requested profiles
+fail startup rather than silently disabling the policy.
 
-**Batching is what buys the target.** The trunk and each fired expert are read once
-per *batch*, not per sequence, so aggregate throughput scales with batch size until
-compute-bound (~312 bf16 TFLOP/s ⇒ ~208 GFLOP/token ⇒ a ~1500 tok/s compute ceiling).
-A batch of ~20–30 concurrent sequences against resident weights lands in the
-**300–400 tok/s aggregate** range. That requires two things this repository does not
-yet do, both flagged honestly:
+Set `K3_GPU_PROFILE_PRELOAD=1` to pay the protected tier's disk/PCIe fill before the
+server accepts traffic. The preload is removed from runtime cache statistics and
+trace capture. `deploy/modal_app.py` enables it.
 
-1. **Resident weights.** 113 GB does not fit in one 80 GB A100. The batched regime
-   needs the always-active set in HBM: **2×A100 80 GB** (or more L40S) with the trunk
-   split across devices, or the trunk pinned and only experts streamed. Streaming the
-   trunk from disk per token, as the CPU engine does, caps you at storage bandwidth
-   and never reaches hundreds of tok/s.
-2. **Continuous batching.** The current backend decodes **one sequence at a time** and
-   the server serialises requests through one worker. A batched decode loop (shared
-   trunk pass, per-sequence KV, dynamic batch assembly) is the missing piece.
+For very large host caches the backend deliberately avoids `cudaHostRegister` over
+the whole arena; pinning hundreds of GB can stall startup or exceed locked-memory
+limits. `K3_GPU_HOST_REGISTER_GB` controls the registration ceiling (64 GB default).
 
-**So, concretely:**
+## Modal shape actually tested
 
-| Setup | Regime | Expected |
-|---|---|---|
-| 1×A100 80 GB, trunk streamed from NVMe | single stream | storage-bound, single-digit to low-tens tok/s |
-| 1×A100 80 GB, most of trunk pinned, experts streamed | single stream | ~15–20 tok/s |
-| 2×A100 80 GB, weights resident, **batched** | aggregate | **~300–400 tok/s** (batch ~24), the target |
-| L40S ×N, weights resident, batched | aggregate | scales with count; per-card HBM is the limit |
+`deploy/modal_b300_probe.py` successfully provisioned exactly one B300 beside Modal's
+maximum 64-CPU, 1 TiB host allocation. A 128 GiB read-only streaming reduction
+sustained 387.7–401.3 GB/s. Raw output is
+[`data/modal-b300-host-bandwidth.txt`](data/modal-b300-host-bandwidth.txt).
 
-The delivered backend gets the single-stream rows right and makes the resident/latent
-memory work; the batched-aggregate row is the next milestone (`docs/ROADMAP.md`).
-Reporting it any other way would be dishonest about a memory-bound workload.
+`deploy/modal_b300_conform.py` compiled native sm_103 and ran the same tiny checkpoint
+through CPU and GPU. Both normal LRU and a 24-hot/24-transient profile produced the
+same greedy token; maximum relative logit difference was 2.249e-4 against a 1e-2 bar.
+This validates execution and cache-policy exactness, not full-model speed.
 
-## Multi-GPU
+## The 10-user, 33 token/s SLA
 
-Not yet. One device per process today. Tensor/expert parallelism across cards — the
-path to the resident-weights batched regime above — is future work; the pointer-
-translation binding and the per-layer streaming ring are structured so a device mesh
-slots in without touching the kernels.
+The literal target is a 30.303 ms decode tick containing one token for each of ten
+users (330 aggregate token/s). `tools/plan_b300.py` replays a routing trace, trains the
+profile on its first half, and evaluates only the second half:
+
+```bash
+python3 tools/plan_b300.py tests/fixtures/expert_trace.bin --batch 10 --expert-gb 160
+```
+
+That held-out replay averages 8,602 distinct fired experts per ten-token tick. The
+unavoidable HBM traffic is therefore approximately:
+
+```text
+113.49 GB trunk + 8,602 * 17,547,264 expert bytes = 264.4 GB/tick
+264.4 GB / 8,000 GB/s = 33.05 ms/tick (theoretical floor)
+```
+
+This floor excludes every multiply, reduction, KV read and kernel launch. Therefore
+ordinary one-token continuous batching cannot meet 30.303 ms on one B300, and an A100
+is further away: its roughly 2 TB/s HBM cannot read even the trunk once in the SLA.
+CUDA flags, larger Linux pages and fused kernels reduce overhead but cannot reduce the
+number of exact weight bytes.
+
+The remaining exact-output route is multi-token verification: process two or more
+candidate positions per user in one trunk pass, commit only the prefix verified by
+the full K3 model, and roll back recurrent/KV state on the first rejection. The draft
+may be prompt lookup or an auxiliary predictor, but the verifier remains this exact
+checkpoint and sampling contract. At depth two, the measured byte arithmetic has
+enough potential throughput only when the second candidate acceptance rate is above
+roughly 50%; that acceptance rate and a multi-sequence state scheduler must be measured
+before the SLA can be claimed.
+
+## Current boundary
+
+The repository now has the single-B300 resident layout, native build, protected expert
+tier, exact cold/unseen fallback, reproducible byte planner, Modal deployment shape,
+and B300 numeric gate. The current server still owns one sequence and serialises its
+FIFO worker. It does **not** yet implement multi-sequence state or speculative
+verification, so it does not claim ten-user/33 token/s service today.
+
+That boundary is intentional: reporting a modelled or tiny-checkpoint number as a
+full 1.56 TB, ten-user measurement would be false.

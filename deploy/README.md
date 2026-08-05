@@ -45,10 +45,11 @@ Environment variables the image honours: `K3_MODEL_DIR` (default `/model`),
 headroom), `K3_API_KEY` (optional auth), `K3_VISION` (set to enable the MoonViT-V2
 tower).
 
-## Modal (A100 80 GB)
+## Modal (one B300)
 
-`deploy/modal_app.py` builds the same Dockerfile and serves on the GPU named by
-`K3_GPU` (default `A100-80GB`).
+`deploy/modal_app.py` uses exactly one B300, CUDA 13.1/sm_103, 64 CPU cores and 1 TiB
+of host RAM. It keeps the full trunk and roughly 160 GB of profiled experts in HBM,
+with 80 transient slots for exact cold/unseen fallback.
 
 ```bash
 pip install modal
@@ -62,9 +63,13 @@ modal serve  deploy/modal_app.py
 modal deploy deploy/modal_app.py
 ```
 
-Set `K3_GPU=L40S` to target an L40S instead, `K3_VRAM_GB` to cap the device budget,
-`K3_API_KEY` to require auth, `K3_MIN_CONTAINERS=1` to keep one instance warm so the
-first-token trunk-pinning cost is paid once rather than per cold start.
+Set `K3_VRAM_GB` to cap the device budget, `K3_CACHE_GB` for the host expert arena,
+and `K3_API_KEY` to require auth. The app caps itself at one container as well as one
+GPU and preloads the expert profile before binding the HTTP port.
+
+The deployment is an experimental exact-model layout, not a 33 token/s/user claim.
+The current server is still single-sequence; the physical ten-user bound and remaining
+multi-token verifier work are in `docs/GPU.md`.
 
 ## GPU vs CPU parity
 

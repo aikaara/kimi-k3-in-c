@@ -1,4 +1,4 @@
-# Run the Kimi K3 HTTP server on Modal, on an NVIDIA A100 80 GB.
+# Run exact Kimi K3 on exactly one Modal NVIDIA B300 (288 GB HBM).
 #
 #   pip install modal
 #   modal token new                      # once, to authenticate
@@ -19,11 +19,9 @@
 #       "messages":[{"role":"user","content":"The capital of France is"}]}'
 #
 # STORAGE REALITY. Kimi K3 is 1.56 TB on disk plus a 109 GB packed trunk. This app
-# mounts them from Modal Volumes; you stage them there once. An A100 80 GB cannot hold
-# the resident set, which is the entire point of this engine: the trunk streams from
-# the volume and the routed experts stream on demand, exactly as on a local NVMe box.
-# Volume read bandwidth is the throughput ceiling here (docs/GPU.md) -- keep the trunk
-# on the fastest Modal storage available to you.
+# mounts them from Modal Volumes; you stage them there once. The B300 holds the full
+# 113.49 GB always-active trunk plus roughly 160 GB of profiled MXFP4 experts in HBM.
+# Cold experts retain the exact checkpoint bytes in host RAM/NVMe.
 
 import os
 import subprocess
@@ -31,7 +29,7 @@ import subprocess
 import modal
 
 APP_NAME = "kimi-k3"
-GPU = os.environ.get("K3_GPU", "A100-80GB")   # "A100-80GB" or "L40S"
+GPU = "B300"                              # deliberately one physical GPU
 PORT = 8399
 
 # The GPU image: the same proven block the conformance and first-light apps use.
@@ -41,7 +39,7 @@ PORT = 8399
 # conditional that evaluates differently local vs in-container makes Modal count a
 # different number of function dependencies on each side and refuse to run.
 image = (
-    modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
+    modal.Image.from_registry("nvidia/cuda:13.1.0-devel-ubuntu24.04", add_python="3.12")
     .apt_install("build-essential", "make")
     .pip_install("numpy")
     .add_local_dir(
@@ -50,7 +48,9 @@ image = (
                 "docs/images", "docs/kimi-k3-tech-report.pdf", "__pycache__"],
     )
     .run_commands(
-        "cd /opt/k3 && make gpu CFLAGS='-O3 -std=gnu99 -Wall -Wextra "
+        "cd /opt/k3 && python3 tools/make_expert_profile.py "
+        "tests/fixtures/expert_trace.bin /opt/k3/kimi-k3-expert-profile.txt",
+        "cd /opt/k3 && make gpu-b300 CFLAGS='-O3 -std=gnu99 -Wall -Wextra "
         "-Wpointer-arith -Wshadow -Wvla -Wno-unused-parameter -mavx2 -mfma "
         "-fopenmp -ffp-contract=off'",
     )
@@ -73,16 +73,16 @@ TRUNK_DIR = "/trunk"
     gpu=GPU,
     volumes={MODEL_DIR: model_vol},
     timeout=24 * 60 * 60,
-    # Split-brain resources: 32 cores for the CPU span's OpenMP kernels, 192 GB RAM
-    # for the host trunk + a ~100 GB expert cache, and local NVMe for the one-time
+    # Modal's largest host allocation beside one GPU. The 1 TiB arena retains cold
+    # expert bytes for the heterogeneous fallback; local NVMe provides the one-time
     # model localisation (the FUSE volume caps a single stream at ~38 MB/s; local
     # NVMe restores the engine's I/O design assumptions).
-    cpu=32,
-    memory=196608,
+    cpu=64,
+    memory=1_048_576,
     ephemeral_disk=1_900_000,
     # EXACTLY one instance: warm (a cold start pays ~25 min of localisation plus
     # the load) and CAPPED. Without max_containers, queued requests during the long
-    # warmup make the autoscaler stack additional A100 containers - each of which
+    # warmup make the autoscaler stack additional GPU containers - each of which
     # pays its own 25-minute localisation before it could serve anything (observed:
     # 5 pending containers within 15 minutes of the first deploy). One engine, one
     # sequence at a time is this server's design; scale-out is a deliberate act,
@@ -115,8 +115,8 @@ def serve():
         "/opt/k3/bin/k3-serve", model_dir,
         "--tok", model_dir,
         "--gpu", "0",
-        "--vram-gb", os.environ.get("K3_VRAM_GB", "76"),
-        "--cache-gb", os.environ.get("K3_CACHE_GB", "100"),
+        "--vram-gb", os.environ.get("K3_VRAM_GB", "280"),
+        "--cache-gb", os.environ.get("K3_CACHE_GB", "820"),
         "--kv", "latent",
         "--max-positions", os.environ.get("K3_MAX_POSITIONS", "8192"),
         "--host", "0.0.0.0",
@@ -126,10 +126,16 @@ def serve():
         cmd += ["--api-key", os.environ["K3_API_KEY"]]
     if os.environ.get("K3_VISION"):
         cmd += ["--vision"]
+    env = dict(os.environ)
+    env.setdefault("K3_GPU_EXPERT_PROFILE", "/opt/k3/kimi-k3-expert-profile.txt")
+    env.setdefault("K3_GPU_PROFILE_PRELOAD", "1")
+    env.setdefault("OMP_NUM_THREADS", "64")
+    env.setdefault("OMP_PROC_BIND", "close")
+    env.setdefault("OMP_PLACES", "cores")
     print("launching:", " ".join(cmd), flush=True)
     # web_server expects the process to bind PORT and keep running. No exec: keep
     # this wrapper alive as the container's entrypoint parent.
-    subprocess.Popen(cmd)
+    subprocess.Popen(cmd, env=env)
 
 
 @app.function(

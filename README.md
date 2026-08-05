@@ -46,7 +46,8 @@ template. Give it more memory and the answer does not change, only the clock:
 
 > **Beyond the CPU floor.** The engine above is the heart of the project and its
 > reason for existing. It now also has, as opt-in additions that leave the CPU path
-> byte-identical: a **CUDA backend** for A100/L40S (`make gpu`, [docs/GPU.md](docs/GPU.md)),
+> byte-identical: a **CUDA backend** for A100/L40S (`make gpu`) and native B300
+> (`make gpu-b300`, [docs/GPU.md](docs/GPU.md)),
 > an **HTTP server** speaking the Anthropic Messages and OpenAI Responses APIs
 > (`make serve`, [docs/SERVING.md](docs/SERVING.md)), the **XTML chat template** so a
 > question is answered rather than completed, native **MoonViT-V2 vision**, and the

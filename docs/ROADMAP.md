@@ -25,35 +25,33 @@ The items below shipped in the GPU + serving change. Each was previously on this
   tolerance). **Chunked prefill** lets long prompts complete in fixed memory.
 - **Sampling.** Opt-in temperature + nucleus (top-p), seeded and reproducible; greedy
   stays the default so the gates hold.
-- **GPU support.** A CUDA backend (`src/gpu/k3_gpu.cu`) for A100 (sm_80) and L40/L40S
-  (sm_89): pinned trunk prefix + streaming ring, device MXFP4 expert cache, latent KV
-  in HBM. `make gpu` / `-DK3_CUDA=ON`; CI compiles both archs (`make gpu-check`).
-  See `docs/GPU.md` for the honest throughput model.
+- **GPU support.** A CUDA backend (`src/gpu/k3_gpu.cu`) for A100 (sm_80), L40/L40S
+  (sm_89), and B300 (native sm_103): resident or streamed trunk, protected-profile
+  plus transient MXFP4 expert cache, and latent KV in HBM. The one-B300 path keeps
+  the full trunk resident and preloads its hot expert tier. See `docs/GPU.md`.
 - **Engine as a library.** Setup, chunked prefill and the decode loop moved behind
   `include/k3/k3_engine.h`, shared by the CLI, the server and the tests, so there is
   one decode loop to keep correct.
 
 ## Next
 
-## 1. Batched / continuous decode
+## 1. Multi-sequence state + exact multi-token verification
 
-The single biggest lever on GPU throughput, and the gap between the single-stream
-numbers `docs/GPU.md` reports and the 300–400 tok/s aggregate target: decode many
-sequences in one trunk pass with per-sequence KV, assembling the batch dynamically as
-requests arrive. The server already serialises through one worker and the engine
-already separates prefill from decode, so the batch loop is additive.
+One-token batching of ten users is below the requested 330 tok/s even at the B300's
+theoretical HBM bandwidth. The next scheduler therefore needs per-sequence KDA/KV
+state plus two-or-more-token exact verification and rollback. It must report accepted
+tokens per verifier pass; candidate acceptance, not a paper peak, decides the result.
 
-## 2. Resident-weights multi-GPU
+## 2. Blackwell tensor-core grouped MXFP4
 
-113 GB of always-active weights does not fit one 80 GB card. Tensor/expert parallelism
-across 2+ A100s (or more L40S) is what lets the batched loop run against resident
-weights instead of a streamed trunk. The pointer-translation binding and per-layer
-ring are structured for a device mesh.
+Replace the auditable scalar-nibble conformance kernel with native block-scaled MXFP4
+grouped GEMM on sm_103, keeping the current kernel as the oracle/fallback. This removes
+arithmetic overhead but not the byte floor documented in `docs/GPU.md`.
 
 ## 3. GPU numeric conformance in CI-with-a-runner
 
-`tools/gpu_conform.sh` checks CPU-vs-GPU token/logit agreement, but needs a device;
-CI only compiles the backend today. A self-hosted GPU runner would close the loop.
+`tools/gpu_conform.sh` checks CPU-vs-GPU token/logit agreement, but needs a device.
+The Modal B300 gate has passed manually; a scheduled runner would make it continuous.
 
 ## 4. Re-run the published campaign under the replicating harness
 

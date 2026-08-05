@@ -595,6 +595,10 @@ void k3_router(int *idx, float *w, const float *x, const float *W,
 void k3_attn_res(float *out, const float *src, const float *fold,
                  int nsrc, int n, float eps)
 {
+    /* Every caller passes nsrc >= 1 (the running residual is always a source), but
+     * the max-then-softmax below reads score[0] unconditionally, so an empty call
+     * must be rejected rather than read uninitialised memory. */
+    if (nsrc <= 0) return;
     /* Returning early would leave `out` holding the previous layer's residual, which
      * the caller cannot distinguish from a computed one. */
     float *score = (float *)malloc((size_t)nsrc * sizeof(float));

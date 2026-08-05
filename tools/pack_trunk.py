@@ -51,7 +51,11 @@ def main():
     nlayers = int(sys.argv[3]) if len(sys.argv) > 3 else 93
     os.makedirs(out, exist_ok=True)
 
-    print("indexing %d shards..." % len(os.listdir(src)))
+    # Count what will actually be indexed. len(listdir) also counts config.json, the
+    # tokenizer files and HuggingFace's .cache directory, which made this line claim
+    # "102 shards" against a verified census of 96.
+    print("indexing %d shards..."
+          % sum(1 for fn in os.listdir(src) if fn.endswith(".safetensors")))
     # name -> (shard_path, absolute_offset, nbytes, dtype, shape)
     where = {}
     for fn in sorted(os.listdir(src)):

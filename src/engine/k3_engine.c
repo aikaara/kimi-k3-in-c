@@ -709,6 +709,7 @@ static inline uint64_t rng_next_(uint64_t *s)
  * O(k*n) like the router's, and k stays small for any realistic top_p. */
 int k3_sample_topp(const float *logits, int n, float temp, float top_p, uint64_t *rng)
 {
+    if (n <= 0) return -1;   /* also keeps (size_t)n below from going enormous */
     if (temp <= 0.0f || top_p <= 0.0f || !rng) return k3_argmax(logits, n);
     if (top_p > 1.0f) top_p = 1.0f;
 

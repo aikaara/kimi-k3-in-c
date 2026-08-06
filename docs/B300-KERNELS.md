@@ -184,6 +184,46 @@ candidates, tiled along V so each block owns a `K x V_tile` slice with no cross-
 reductions. A K3 state slice is 128x128 floats per head, 64 KB — comfortably
 SRAM-resident, and bandwidth-trivial next to expert streaming.
 
+## 5a. bf16 tensor cores make the block-scaled FP4 project unnecessary
+
+**Measured, and it changes the plan.** The whole tcgen05 investigation below was
+chasing a way to get MXFP4 weights onto the tensor cores. There is a far cheaper one:
+the kernel already expands nibbles into registers, so expanding them to **bf16**
+instead of fp32 feeds plain `mma.sync.m16n8k16` - available since **sm_80**, with no
+TMEM, no scale repacking, no architecture-specific target, and no CUTLASS.
+
+**The conversion is exact, not a precision trade.** An e2m1 value carries at most 3
+significant bits and the MXFP4 scale is a power of two, so `value * 2^(s-127)` needs
+at most 3 mantissa bits. bf16 has 8, and its exponent range is fp32's. Accumulation
+stays fp32 inside the MMA, exactly as before.
+
+Measured against the tuned scalar kernel at the real expert geometry:
+
+| N | scalar | bf16 MMA | |
+|---:|---:|---:|---|
+| 1 | **1.042 TB/s** | 0.695 | scalar wins; MMA has fixed setup cost |
+| 4 | 0.457 | **0.564** | MMA 1.2x |
+| 10 | 0.229 | **0.446** | MMA **1.95x** |
+| 16 | 0.084 | **0.446** | MMA **5.3x** |
+
+The number that matters is not the ratio but the **shape**: MMA costs 0.210 ms at
+both N=10 and N=16, while the scalar kernel degrades from 0.229 to 0.084 TB/s over
+the same range. Cost flat in N is the amortisation the serving plan requires, and the
+scalar path structurally cannot provide it.
+
+At 6.4% of roofline this MMA kernel is *naive* - it reads four individual BYTES per
+lane per k-tile (the same byte-at-a-time defect that cost the scalar kernel 8.4x
+before it was fixed), stages nothing in shared memory, and re-reads activations from
+global. It establishes the SHAPE, not the achievable rate. Applying the same four
+fixes that took the scalar kernel from 0.125 to 1.042 TB/s is the obvious next step,
+and unlike everything in section 5b it needs no new hardware feature.
+
+**Consequence for the build order: step 3 is no longer "block-scaled FP4".** It is
+"optimise the bf16 MMA kernel", which runs on hardware we already target and needs
+none of the TMEM/repacking/arch-suffix machinery below. Section 5b is retained
+because its cuBLASLt finding is definitive and its tcgen05 question remains open, but
+it is no longer on the critical path.
+
 ## 5b. Which route to block-scaled FP4 is actually open
 
 Probed on the device rather than assumed (`benchmarks/b300_fp4_probe.cu`), because

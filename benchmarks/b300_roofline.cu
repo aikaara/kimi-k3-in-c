@@ -346,6 +346,111 @@ __global__ static void mxfp4_gemv_v2(float *__restrict__ Y,
     }
 }
 
+/* ------------------------------------------------ Q2c: bf16 TENSOR-CORE expert GEMM --
+ * The measured scalar ceiling (docs/B300-KERNELS.md) says CUDA-core code cannot be
+ * memory-bound past ~3 tokens per batch: 27% of roofline at N=10, 4% at N=70. The
+ * obvious cure was tcgen05.mma .kind::mxf4, which needs TMEM-staged scale factors, a
+ * 128x4 tile-atom repack of every scale byte, TN-only operands and an
+ * architecture-specific target. None of that is necessary.
+ *
+ * We already expand MXFP4 nibbles into registers. Expanding them to BF16 instead of
+ * fp32 lets plain mma.sync.m16n8k16 - available since sm_80, no TMEM, no repacking,
+ * no arch suffix, no CUTLASS - do the arithmetic, and bf16 tensor cores are ~2.2
+ * PFLOP/s against the ~72 TFLOP/s of the CUDA cores. That moves the ceiling from 27%
+ * of roofline to 100% at every batch size we care about.
+ *
+ * AND IT IS EXACT. An e2m1 value carries at most 3 significant bits and the MXFP4
+ * scale is a power of two, so value * 2^(s-127) needs at most 3 mantissa bits: bf16
+ * has 8, and its exponent range is fp32's. The dequantised weight is therefore
+ * REPRESENTED EXACTLY in bf16 - this is not a precision trade. Accumulation stays
+ * fp32 inside the MMA, as it already was.
+ *
+ * Fragment layout for m16n8k16 (PTX ISA), gid = lane>>2, tig = lane&3:
+ *   A 16x16 row-major, 4 regs/lane: rows {gid, gid+8} x cols {tig*2, +1} and +8
+ *   B 16x8  col-major, 2 regs/lane: col gid, rows {tig*2, +1} and +8
+ *   C 16x8  fp32,      4 regs/lane: rows {gid, gid+8}, cols {tig*2, +1}
+ * A is the weight tile [16 rows][16 k]; B is activations laid out [token][k], which
+ * IS B col-major; C is Y[row][token].
+ *
+ * A 16-wide k-tile always lies inside ONE 32-element scale group, so each lane
+ * applies its rows' scale to the A fragment before the MMA - the scale cannot be
+ * factored out of the accumulator because it varies across k-tiles.
+ */
+#define MMA_WARPS 8                       /* 128 rows per block */
+
+__device__ __forceinline__ static unsigned int k3g_pack_bf16x2(float lo, float hi)
+{
+    /* bf16 is the top 16 bits of fp32; the values are exactly representable here
+     * (see the header), so truncation loses nothing. */
+    const unsigned int a = __float_as_uint(lo) >> 16;
+    const unsigned int b = __float_as_uint(hi) >> 16;
+    return (b << 16) | a;
+}
+
+template <int NTOK>
+__global__ static void mxfp4_mma_bf16(float *__restrict__ Y,
+                                      const float *__restrict__ X,
+                                      const unsigned char *__restrict__ packed,
+                                      const unsigned char *__restrict__ scales,
+                                      int in, int rows, size_t pstride, size_t sstride)
+{
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int e = blockIdx.y;
+    const int row0 = blockIdx.x * (MMA_WARPS * 16) + warp * 16;
+    if (row0 >= rows) return;
+
+    const unsigned char *P = packed + (size_t)e * pstride;
+    const unsigned char *S = scales + (size_t)e * sstride;
+    const int ngrp = in / GROUP;
+
+    float c[4] = {0.f, 0.f, 0.f, 0.f};
+
+    for (int k0 = 0; k0 < in; k0 += 16) {
+        /* ---- A fragment: 8 nibbles per lane, dequantised to bf16 ---- */
+        const int rA0 = row0 + gid, rA1 = row0 + gid + 8;
+        const int sg  = k0 / GROUP;                      /* one group per k-tile */
+        const float s0 = exp2f((float)S[(size_t)rA0 * ngrp + sg] - 127.f);
+        const float s1 = exp2f((float)S[(size_t)rA1 * ngrp + sg] - 127.f);
+        /* cols {tig*2, tig*2+1} share ONE byte; {+8,+9} share another */
+        const unsigned char b00 = P[(size_t)rA0 * (in / 2) + (k0 >> 1) + tig];
+        const unsigned char b01 = P[(size_t)rA0 * (in / 2) + (k0 >> 1) + tig + 4];
+        const unsigned char b10 = P[(size_t)rA1 * (in / 2) + (k0 >> 1) + tig];
+        const unsigned char b11 = P[(size_t)rA1 * (in / 2) + (k0 >> 1) + tig + 4];
+        unsigned int a[4];
+        a[0] = k3g_pack_bf16x2(d_e2m1[b00 & 0x0F] * s0, d_e2m1[b00 >> 4] * s0);
+        a[1] = k3g_pack_bf16x2(d_e2m1[b10 & 0x0F] * s1, d_e2m1[b10 >> 4] * s1);
+        a[2] = k3g_pack_bf16x2(d_e2m1[b01 & 0x0F] * s0, d_e2m1[b01 >> 4] * s0);
+        a[3] = k3g_pack_bf16x2(d_e2m1[b11 & 0x0F] * s1, d_e2m1[b11 >> 4] * s1);
+
+        /* ---- B fragment: activations, token = gid, k = k0 + tig*2 (+8) ---- */
+        const int tk = gid;
+        unsigned int b[2] = {0u, 0u};
+        if (tk < NTOK) {
+            const float *xt = X + (size_t)tk * in + k0;
+            b[0] = k3g_pack_bf16x2(xt[tig * 2], xt[tig * 2 + 1]);
+            b[1] = k3g_pack_bf16x2(xt[tig * 2 + 8], xt[tig * 2 + 9]);
+        }
+
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    }
+
+    /* C: rows {gid, gid+8}, cols {tig*2, tig*2+1} = tokens */
+    const int t0 = tig * 2, t1 = tig * 2 + 1;
+    if (t0 < NTOK) {
+        if (row0 + gid     < rows) Y[(size_t)t0 * rows + row0 + gid]     = c[0];
+        if (row0 + gid + 8 < rows) Y[(size_t)t0 * rows + row0 + gid + 8] = c[2];
+    }
+    if (t1 < NTOK) {
+        if (row0 + gid     < rows) Y[(size_t)t1 * rows + row0 + gid]     = c[1];
+        if (row0 + gid + 8 < rows) Y[(size_t)t1 * rows + row0 + gid + 8] = c[3];
+    }
+}
+
 /* --------------------------------------------------------------------- Q4 launch --*/
 __global__ static void empty_kernel(void) {}
 
@@ -559,6 +664,49 @@ int main(int argc, char **argv)
                     if (N == 10 && bm)
                         printf("      -> a 10-user tick reads ~264.4 GB of experts;\n"
                                "         at this rate that is %.1f ms = %.0f tok/s\n",
+                               264.4e9 / (tbs * 1e12) * 1e3,
+                               10.0 / (264.4e9 / (tbs * 1e12)));
+                }
+                printf("\n");
+
+                /* ---- Q2c: the same work on bf16 tensor cores ---- */
+                printf("=== Q2c: bf16 tensor-core MMA (mma.sync.m16n8k16) ===\n");
+                printf("    %-5s %-10s %-11s %-11s %-9s\n",
+                       "N", "ms/call", "eff TB/s", "%roofline", "MB/token");
+                for (size_t k = 0; k < sizeof NS2 / sizeof NS2[0]; k++) {
+                    const int N = NS2[k];
+                    const dim3 grid((rows + MMA_WARPS * 16 - 1) / (MMA_WARPS * 16),
+                                    nexp);
+                    const int threads = MMA_WARPS * 32;
+                    #define MMA_LAUNCH(NN)                                            \
+                        mxfp4_mma_bf16<NN><<<grid, threads>>>(                        \
+                            Y, X, packed, scales, in, rows, pbytes, sbytes)
+                    #define MMA_DISPATCH                                              \
+                        do {                                                          \
+                            if      (N == 1)  MMA_LAUNCH(1);                           \
+                            else if (N == 4)  MMA_LAUNCH(4);                           \
+                            else if (N == 10) MMA_LAUNCH(10);                          \
+                            else              MMA_LAUNCH(16);                          \
+                        } while (0)
+                    MMA_DISPATCH;
+                    if (cudaDeviceSynchronize() != cudaSuccess) {
+                        printf("    %-5d (kernel failed: %s)\n", N,
+                               cudaGetErrorString(cudaGetLastError()));
+                        continue;
+                    }
+                    const int iters = 30;
+                    CHECK(cudaEventRecord(t0));
+                    for (int it = 0; it < iters; it++) MMA_DISPATCH;
+                    CHECK(cudaEventRecord(t1));
+                    CHECK(cudaDeviceSynchronize());
+                    CHECK(cudaGetLastError());
+                    const double ms = now_ms(t0, t1) / iters;
+                    const double tbs = (double)wall / (ms * 1e-3) / 1e12;
+                    printf("    %-5d %-10.3f %-11.3f %-11.1f %-9.3f\n",
+                           N, ms, tbs, 100.0 * tbs / best_bw,
+                           (double)wall / N / 1e6);
+                    if (N == 10)
+                        printf("      -> 264.4 GB tick = %.1f ms = %.0f tok/s\n",
                                264.4e9 / (tbs * 1e12) * 1e3,
                                10.0 / (264.4e9 / (tbs * 1e12)));
                 }

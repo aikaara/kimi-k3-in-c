@@ -92,6 +92,29 @@ __global__ static void bw_read(const float4 *__restrict__ src, size_t n4,
  * STREAMING is a compile-time twin rather than a branch: __ldcs() emits ld.global.cs,
  * the "evict first" cache policy, which is what a 17.55 MB read-once expert wants
  * from a 126 MB L2 that other tensors are trying to live in. */
+/* e2m1 -> fp32 by BIT ARITHMETIC, no memory access.
+ *
+ * The __constant__ LUT below is indexed by the nibble, so every lane wants a
+ * DIFFERENT address - and constant memory only broadcasts on uniform addresses,
+ * serialising divergent ones up to 16 ways on the innermost loop of every weight
+ * byte. This builds the float directly instead: sign is bit 3, exponent bits 2-1
+ * (bias 1, so the fp32 field is e+126), mantissa bit 0 (fp32 bit 22), with the
+ * e==0 subnormals being exactly +/-0 and +/-0.5. Verified bit-exact against the
+ * LUT for all 16 codes including the signed zero.
+ *
+ * Chosen over the CUDA 12.8+ __nv_cvt_fp4x2_to_halfraw2 intrinsic deliberately:
+ * that header does not exist in the CUDA 12.4 image the A100 conformance gate
+ * builds, so using it would put the production path behind an arch/version guard
+ * that the gate never exercises. This compiles everywhere. */
+__device__ __forceinline__ static float k3g_e2m1_bits(unsigned int n)
+{
+    const unsigned int e = (n >> 1) & 3u, m = n & 1u;
+    unsigned int b = (n & 8u) << 28;                       /* sign */
+    if (e)      b |= ((e + 126u) << 23) | (m << 22);       /* normal */
+    else if (m) b |= (126u << 23);                         /* +/-0.5 */
+    return __int_as_float((int)b);
+}
+
 __constant__ static float d_e2m1[16] = {
     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
@@ -205,7 +228,7 @@ __global__ static void mxfp4_matvec_n(float *__restrict__ Y,
  * instead of amortising: the weight stream was constant but each extra token added a
  * fresh stream of spill traffic. A compile-time N unrolls the loop and keeps every
  * accumulator in a register. */
-template <int N>
+template <int N, bool BITMATH>
 __global__ static void mxfp4_gemv_v2(float *__restrict__ Y,
                                      const float *__restrict__ X,
                                      const unsigned char *__restrict__ packed,
@@ -281,10 +304,17 @@ __global__ static void mxfp4_gemv_v2(float *__restrict__ Y,
             for (int q = 0; q < 4; q++) {
                 const unsigned char b0 = (unsigned char)(lo >> (q * 8));
                 const unsigned char b1 = (unsigned char)(hi >> (q * 8));
-                w[q * 2 + 0] = d_e2m1[b0 & 0x0F];  /* low nibble = EVEN element */
-                w[q * 2 + 1] = d_e2m1[b0 >> 4];
-                w[8 + q * 2 + 0] = d_e2m1[b1 & 0x0F];
-                w[8 + q * 2 + 1] = d_e2m1[b1 >> 4];
+                if (BITMATH) {
+                    w[q * 2 + 0]     = k3g_e2m1_bits(b0 & 0x0F);  /* low = EVEN */
+                    w[q * 2 + 1]     = k3g_e2m1_bits(b0 >> 4);
+                    w[8 + q * 2 + 0] = k3g_e2m1_bits(b1 & 0x0F);
+                    w[8 + q * 2 + 1] = k3g_e2m1_bits(b1 >> 4);
+                } else {
+                    w[q * 2 + 0]     = d_e2m1[b0 & 0x0F];         /* low = EVEN */
+                    w[q * 2 + 1]     = d_e2m1[b0 >> 4];
+                    w[8 + q * 2 + 0] = d_e2m1[b1 & 0x0F];
+                    w[8 + q * 2 + 1] = d_e2m1[b1 >> 4];
+                }
             }
 
             /* padded read: element (lane*16 + q) lives at lane*V2_PAD + q */
@@ -490,24 +520,27 @@ int main(int argc, char **argv)
             if (copies < nexp) {
                 printf("    (only %d expert copies resident; need %d)\n\n", copies, nexp);
             } else {
-                printf("    %-5s %-10s %-11s %-11s %-9s\n",
-                       "N", "ms/call", "eff TB/s", "%roofline", "MB/token");
-                for (size_t k = 0; k < sizeof NS2 / sizeof NS2[0]; k++) {
-                    const int N = NS2[k];
+                printf("    %-5s %-9s %-10s %-11s %-11s %-9s\n",
+                       "N", "decode", "ms/call", "eff TB/s", "%roofline", "MB/token");
+                for (size_t kk = 0; kk < 2 * (sizeof NS2 / sizeof NS2[0]); kk++) {
+                    const int N = NS2[kk >> 1];
+                    const bool bm = (kk & 1) != 0;
                     const int rpb = V2_WARPS * V2_RPW;
                     const dim3 grid((rows + rpb - 1) / rpb, nexp);
                     const int threads = V2_WARPS * 32;
                     const size_t shmem = (size_t)N * XSTRIDE * sizeof(float);
-                    #define LAUNCH_N(NN)                                              \
-                        mxfp4_gemv_v2<NN><<<grid, threads, shmem>>>(                  \
+                    #define LAUNCH_N(NN, BM)                                          \
+                        mxfp4_gemv_v2<NN, BM><<<grid, threads, shmem>>>(               \
                             Y, X, packed, scales, in, rows, pbytes, sbytes)
-                    #define DISPATCH_N                                                \
+                    #define DISPATCH_BM(BM)                                           \
                         do {                                                          \
-                            if      (N == 1)  LAUNCH_N(1);                            \
-                            else if (N == 4)  LAUNCH_N(4);                            \
-                            else if (N == 10) LAUNCH_N(10);                           \
-                            else              LAUNCH_N(16);                           \
+                            if      (N == 1)  LAUNCH_N(1,  BM);                       \
+                            else if (N == 4)  LAUNCH_N(4,  BM);                       \
+                            else if (N == 10) LAUNCH_N(10, BM);                       \
+                            else              LAUNCH_N(16, BM);                       \
                         } while (0)
+                    #define DISPATCH_N do { if (bm) DISPATCH_BM(true);                \
+                                            else    DISPATCH_BM(false); } while (0)
                     DISPATCH_N;
                     CHECK(cudaDeviceSynchronize());
                     CHECK(cudaGetLastError());
@@ -520,10 +553,10 @@ int main(int argc, char **argv)
                     CHECK(cudaGetLastError());
                     const double ms = now_ms(t0, t1) / iters;
                     const double tbs = (double)wall / (ms * 1e-3) / 1e12;
-                    printf("    %-5d %-10.3f %-11.3f %-11.1f %-9.3f\n",
-                           N, ms, tbs, 100.0 * tbs / best_bw,
-                           (double)wall / N / 1e6);
-                    if (N == 10)
+                    printf("    %-5d %-9s %-10.3f %-11.3f %-11.1f %-9.3f\n",
+                           N, bm ? "bitmath" : "LUT", ms, tbs,
+                           100.0 * tbs / best_bw, (double)wall / N / 1e6);
+                    if (N == 10 && bm)
                         printf("      -> a 10-user tick reads ~264.4 GB of experts;\n"
                                "         at this rate that is %.1f ms = %.0f tok/s\n",
                                264.4e9 / (tbs * 1e12) * 1e3,

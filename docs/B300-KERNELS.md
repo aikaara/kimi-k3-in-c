@@ -126,10 +126,25 @@ path as the released 3584/3072 shapes) and a third leg pins the fallback via
 
 ### Still on the table
 
-- **The `__constant__` LUT serialises.** `d_e2m1[nibble]` takes a different address per
-  lane, and constant memory only broadcasts on *uniform* addresses — divergent ones
-  serialise up to 16 ways, on the innermost loop of every weight byte. Blackwell has a
-  hardware FP4-to-half conversion (`cuda_fp4.h`) that deletes the lookup entirely.
+- ~~The `__constant__` LUT serialises.~~ **DISPROVEN BY MEASUREMENT.** The reasoning
+  was sound — `d_e2m1[nibble]` takes a different address per lane, and constant memory
+  only broadcasts on *uniform* addresses — but the effect is not there. Replacing the
+  lookup with pure bit arithmetic (sign from bit 3, exponent bits 2-1 biased by 1,
+  mantissa bit 0; verified bit-exact against the LUT for all 16 codes including the
+  signed zero) measured **slower at every batch size production uses**:
+
+  | N | LUT | bitmath | |
+  |---:|---:|---:|---|
+  | 1 | **1.042 TB/s** | 0.612 | LUT 1.7x better — this is the production regime |
+  | 4 | **0.457** | 0.362 | LUT better |
+  | 10 | **0.229** | 0.209 | LUT better |
+  | 16 | 0.084 | **0.157** | bitmath 1.9x better |
+
+  The 64-byte LUT evidently services divergent lanes near broadcast speed on this
+  part, and six extra ALU ops per weight cost more than the serialisation they avoid.
+  The LUT stays. The bitmath decoder stays in the benchmark, not the engine, because
+  it wins 1.9x at N=16 and that regime arrives with continuous batching — at which
+  point the choice should be made by measurement again rather than by this table.
 - **Register pressure now binds.** The N=16 regression above is `acc[8][16]` spilling;
   rows-per-warp must scale down as N scales up, so the tile shape should be chosen per
   batch size rather than fixed.

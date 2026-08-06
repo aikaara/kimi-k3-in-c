@@ -64,9 +64,13 @@ requirements are the actual build spec, not incidental complexity:
   K-scales, rows interleaved at 32-row stride — not a linear `[row][K/32]` array
   **[unverified**, CUTLASS**]**. A load-time pass, not a per-token cost.
 - **TN layout only** **[unverified**, CUTLASS**]**.
-- No cuBLASLt path exists for MXFP4: its FP4 sample is NVFP4 (16-element blocks,
-  UE4M3), and its 32-element UE8M0 mode pairs with MXFP8 **[unverified]**. Hand-written
-  or CUTLASS, not a library call.
+- **No cuBLASLt path exists for MXFP4 — now MEASURED, not inferred.** On a B300 under
+  CUDA 13.1 / cuBLASLt 130200, `VEC32_UE8M0` (our checkpoint's scale format) returns
+  **0 algorithms, status 7, across all six** scale-mode x output-dtype x N
+  configurations tried. `VEC16_UE4M3` (NVFP4) returns **8 algorithms** through the
+  same descriptor code, which is the control: it proves the setup is valid and the
+  absence is the library's, not the caller's. Raw output in
+  [`data/b300-fp4-probe.txt`](data/b300-fp4-probe.txt).
 
 The format itself matches exactly — hardware `mxf4` is 32-element blocks with UE8M0
 scales, which is the checkpoint's layout **[unverified]** — so this is a repacking and
@@ -180,6 +184,37 @@ candidates, tiled along V so each block owns a `K x V_tile` slice with no cross-
 reductions. A K3 state slice is 128x128 floats per head, 64 KB — comfortably
 SRAM-resident, and bandwidth-trivial next to expert streaming.
 
+## 5b. Which route to block-scaled FP4 is actually open
+
+Probed on the device rather than assumed (`benchmarks/b300_fp4_probe.cu`), because
+the two routes differ by weeks of work.
+
+**cuBLASLt: closed for MXFP4, open for NVFP4.** See the measurement above. This is
+the single most consequential finding for the build order, and it opens an option
+that was not previously on the table:
+
+  **MXFP4 -> NVFP4 transcoding at load time.** The two formats share the *same
+  e2m1 nibbles*; only the scale representation differs (32-element UE8M0 versus
+  16-element UE4M3). A load-time pass could split each 32-element group into two
+  16-element groups carrying the same power of two, and then the whole expert GEMM
+  becomes a supported library call. The catch is range: UE8M0 spans 2^-127..2^127
+  while E4M3 is far narrower, so the transcode is exact only if every scale fits,
+  possibly after factoring a per-tensor scale out first. For a repository whose
+  premise is that the output is byte-identical to the reference, this must be
+  **verified exhaustively over the real checkpoint's scale bytes and refused if any
+  expert does not fit** - never silently approximated. Untested; listed as the most
+  promising lead, not a plan.
+
+**tcgen05: not yet answered.** Inline `tcgen05.alloc` was rejected on `sm_103`,
+`sm_103a`, `sm_100a` and `sm_100f`. That looks damning but is not yet a result: nvcc
+emitted `compute_103.ptx` for `-arch=sm_103a` and ptxas named the target `sm_103`, so
+the **architecture-specific `a` suffix is being dropped** somewhere in the
+invocation. Arch-accelerated instructions live only in the `a` targets (Hopper's
+`wgmma` needs `sm_90a`, not `sm_90`), so the next step is an explicit
+`-gencode arch=compute_100a,code=sm_100a` and a syntax check against the PTX ISA,
+not a conclusion. CUTLASS handles this plumbing and is the fallback if hand-written
+PTX stays out of reach.
+
 ## 6. Build order
 
 1. ~~**Port the four measured fixes into `k3g_mxfp4_gather`**~~ **DONE.** Landed as
@@ -188,9 +223,13 @@ SRAM-resident, and bandwidth-trivial next to expert streaming.
    aligned bases) do not hold. Gated on three legs: fast/full-span 3.884e-05,
    fast/mid-split 1.967e-06, fallback 3.792e-05, all against a 1e-2 bar.
 2. **Hardware FP4 conversion** to kill the LUT serialisation.
-3. **CUTLASS block-scaled MMA** for the expert GEMM, with the load-time scale
-   repacking. This is what lifts the N>=10 ceiling from 27% of roofline; everything
-   before it is fighting for a fraction of that 27%.
+3. **Block-scaled FP4 for the expert GEMM.** This is what lifts the N>=10 ceiling
+   from 27% of roofline; everything before it fights for a fraction of that 27%.
+   Route undecided and now evidence-bounded: cuBLASLt is measured closed for MXFP4
+   and open for NVFP4, so the order of attack is (a) determine whether the
+   checkpoint's UE8M0 scales transcode exactly into NVFP4's UE4M3 blocks, which
+   would make this a library call; else (b) settle the tcgen05 arch-suffix question
+   and hand-write it, or take CUTLASS.
 4. **Graph replay** for the launch overhead.
 5. **Speculative verification with factor-buffered KDA rollback** — the throughput
    lever from `GPU.md`, now with a published rollback design.

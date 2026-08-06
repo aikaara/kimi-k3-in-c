@@ -1,0 +1,42 @@
+# measured on Modal B300 SXM6 (sm_103), CUDA 13.1 / cuBLASLt 130200
+# benchmarks/b300_fp4_probe.cu - which route to block-scaled MXFP4 is open?
+#
+# VERDICT 1 (definitive): cuBLASLt has NO MXFP4 path. NVFP4 plans 8 algorithms
+# through the SAME descriptor code, which proves the setup is valid and the
+# absence is the library's. Confirms the published-sample survey by measurement.
+#
+# VERDICT 2 (inconclusive): tcgen05 inline PTX was rejected on every target
+# tried, but note nvcc emitted compute_103.ptx for -arch=sm_103a and ptxas
+# named target 'sm_103' - the arch-specific 'a' suffix is being DROPPED, so
+# this indicts the invocation (explicit -gencode arch=compute_100a,code=sm_100a)
+# or the inline syntax, NOT the hardware. Not yet an answer.
+=== B. cuBLASLt heuristic sweep, expert shape C[3072 x N] = A[3072x3584] * B[3584xN] ===
+  VEC32_UE8M0 scale mode (MXFP4's)        : yes
+  VEC16_UE4M3 scale mode (NVFP4's)        : yes
+    VEC32_UE8M0/MXFP4  D=bf16 N=16   status  7  algos 0  
+    VEC32_UE8M0/MXFP4  D=bf16 N=128  status  7  algos 0  
+    VEC32_UE8M0/MXFP4  D=f16  N=16   status  7  algos 0  
+    VEC32_UE8M0/MXFP4  D=f16  N=128  status  7  algos 0  
+    VEC32_UE8M0/MXFP4  D=f32  N=16   status  7  algos 0  
+    VEC32_UE8M0/MXFP4  D=f32  N=128  status  7  algos 0  
+    VEC16_UE4M3/NVFP4  D=bf16 N=16   status  0  algos 8  <-- USABLE
+    VEC16_UE4M3/NVFP4  D=bf16 N=128  status  0  algos 8  <-- USABLE
+    VEC16_UE4M3/NVFP4  D=f16  N=16   status  0  algos 2  <-- USABLE
+    VEC16_UE4M3/NVFP4  D=f16  N=128  status  0  algos 8  <-- USABLE
+    VEC16_UE4M3/NVFP4  D=f32  N=16   status  0  algos 8  <-- USABLE
+    VEC16_UE4M3/NVFP4  D=f32  N=128  status  0  algos 8  <-- USABLE
+    6 of 12 configurations usable
+
+=== C. tcgen05 inline PTX acceptance by target ===
+=== tcgen05 on sm_103: rejected ===
+  ptxas /tmp/tmpxft_00000042_00000000-6_b300_fp4_probe.ptx, line 34; error   : Instruction 'tcgen05.alloc' not supported on .target 'sm_103'
+  ptxas /tmp/tmpxft_00000042_00000000-6_b300_fp4_probe.ptx, line 34; error   : Feature '.cta_group::1' not supported on .target 'sm_103'
+=== tcgen05 on sm_103a: rejected ===
+  ptxas /tmp/tmpxft_00000051_00000000-7_b300_fp4_probe.compute_103.ptx, line 34; error   : Instruction 'tcgen05.alloc' not supported on .target 'sm_103'
+  ptxas /tmp/tmpxft_00000051_00000000-7_b300_fp4_probe.compute_103.ptx, line 34; error   : Feature '.cta_group::1' not supported on .target 'sm_103'
+=== tcgen05 on sm_100a: rejected ===
+  ptxas /tmp/tmpxft_00000060_00000000-7_b300_fp4_probe.compute_100.ptx, line 34; error   : Instruction 'tcgen05.alloc' not supported on .target 'sm_100'
+  ptxas /tmp/tmpxft_00000060_00000000-7_b300_fp4_probe.compute_100.ptx, line 34; error   : Feature '.cta_group::1' not supported on .target 'sm_100'
+=== tcgen05 on sm_100f: rejected ===
+  ptxas /tmp/tmpxft_0000006f_00000000-7_b300_fp4_probe.compute_100.ptx, line 34; error   : Instruction 'tcgen05.alloc' not supported on .target 'sm_100'
+  ptxas /tmp/tmpxft_0000006f_00000000-7_b300_fp4_probe.compute_100.ptx, line 34; error   : Feature '.cta_group::1' not supported on .target 'sm_100'

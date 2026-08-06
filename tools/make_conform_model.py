@@ -20,7 +20,8 @@ WHAT THIS IS FOR
 
 DIMENSION CONSTRAINTS, inherited from the real format
     - latent and moe_inter must be multiples of 32 (MXFP4 group size: the scale
-      count check is scale_cols * 32 == packed_cols * 2).
+      count check is scale_cols * 32 == packed_cols * 2), and of 512 if the fixture
+      is to exercise the GPU backend's fast expert matvec rather than its fallback.
     - full_attn_layers is ONE-based, like the released config.
 
 Usage: make_conform_model.py <out_dir> [seed]
@@ -44,14 +45,20 @@ N_HEADS = 2
 Q_LORA, KV_LORA = 24, 32
 QK_NOPE, QK_ROPE, V_HEAD = 16, 8, 16
 N_EXPERTS, TOPK, N_SHARED = 8, 2, 1
-LATENT, MOE_INTER = 32, 32     # multiples of 32: MXFP4 group geometry
+# Multiples of 512, not merely of the 32-element MXFP4 group. The GPU backend's fast
+# expert matvec requires K to be a whole number of 512-element steps and falls back to
+# the generic kernel otherwise, so a 32-wide fixture would gate the fallback and leave
+# the kernel production actually runs completely untested - which is exactly what it
+# did until this was caught. The released model uses 3584 and 3072; 512 is the
+# smallest value that exercises the same code path.
+LATENT, MOE_INTER = 512, 512
 DENSE_INTER = 96
 ATTN_RES_BLOCK = 2
 MAX_POS = 4096
 
 P = KDA_HEADS * KDA_HDIM       # 32
 QH = QK_NOPE + QK_ROPE         # 24
-SI = MOE_INTER * N_SHARED      # 32
+SI = MOE_INTER * N_SHARED      # 512
 
 
 def bf16_bits(f32: np.ndarray) -> np.ndarray:

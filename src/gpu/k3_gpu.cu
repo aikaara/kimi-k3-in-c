@@ -535,6 +535,119 @@ typedef struct {
  *
  * A NULL matrix (a dropped expert) writes zeros so the weighted sum stays
  * well-defined. */
+/* Rows each warp owns, warps per block, and the padded lane stride. A block owns
+ * K3G_WARPS*K3G_RPW rows of ONE expert and stages that expert's activation vector
+ * once for all of them; see k3g_mxfp4_gather_fast for why each number is what it is.
+ * K3G_PAD is coprime with 32, which is the whole point of it. */
+#define K3G_WARPS 8
+#define K3G_RPW   8
+#define K3G_RPB  (K3G_WARPS * K3G_RPW)
+#define K3G_PAD  17
+#define K3G_STEP 512                  /* 32 lanes x 16 elements per lane */
+
+/* Floats of shared memory the padded activation staging needs for a K of `in`. */
+static inline size_t k3g_xs_floats(int in)
+{
+    return (size_t)((in + 15) / 16) * K3G_PAD;
+}
+
+/* The fast expert matvec. Same arithmetic as the generic kernel below, same MXFP4
+ * contract (nibbles expanded in registers, never materialised, low nibble EVEN), but
+ * measured at 9.1x the generic kernel's throughput on a B300 at this geometry -
+ * benchmarks/b300_roofline.cu, results in docs/data/b300-roofline.txt.
+ *
+ * The generic kernel's four defects, each measured separately:
+ *
+ *   ACTIVATIONS FROM GLOBAL. It reads xg[] straight from global memory inside the
+ *   group loop, so activation traffic competes with - and at batch swamps - the
+ *   weight stream the kernel exists to perform. Here the expert's activation vector
+ *   is staged into shared memory ONCE per block and reused by all 64 rows.
+ *
+ *   BANK CONFLICTS. The natural layout gives lane l the contiguous run
+ *   [l*16, l*16+16), so step q touches bank (l*16 + q) % 32 - and l*16 % 32 is only
+ *   ever 0 or 16, collapsing 32 lanes onto two banks. Padding to a 17-float lane
+ *   stride makes all 32 distinct, while leaving the staging write in index order so
+ *   the global side stays coalesced.
+ *
+ *   BLOCK-WIDE REDUCTION. It pays a __syncthreads tree over 128 threads to reduce
+ *   one row. A warp owns a row here and reduces with five shuffles, no barrier.
+ *
+ *   BYTE-AT-A-TIME LOADS. It reads packed bytes singly in a scalar loop. Each lane
+ *   here pulls a uint2: 8 bytes, 16 weights, one instruction.
+ *
+ * PRECONDITIONS, checked by the caller (k3g_mxfp4_dispatch), not here:
+ *   group == 32, in % K3G_STEP == 0, and the packed/scale pointers 8-byte aligned.
+ * Every released K3 expert shape satisfies these (in is 3584 or 3072, and every
+ * tensor size in the run is a multiple of 8), but a checkpoint that did not would
+ * silently read misaligned, so the dispatcher falls back instead of assuming. */
+__global__ static void k3g_mxfp4_gather_fast(float *Y, const float *X, int xstride,
+                                             const K3GQPtr *mats,
+                                             int which, int in, int rows)
+{
+    extern __shared__ float xs[];
+    const int e    = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = blockIdx.x * K3G_RPB + warp * K3G_RPW;
+    const K3GQPtr *m = &mats[e * 3 + which];
+
+    /* Stage this expert's activation vector, padded. Element k lives at
+     * (k>>4)*K3G_PAD + (k&15): reads hit bank (17*lane + q) % 32, all distinct. */
+    const float *xe = X + (size_t)e * xstride;
+    for (int i = threadIdx.x; i < in; i += blockDim.x)
+        xs[(size_t)(i >> 4) * K3G_PAD + (i & 15)] = xe[i];
+    __syncthreads();
+
+    if (!m->p) {                       /* dropped expert: zero, never garbage */
+        if (lane == 0)
+            for (int r = 0; r < K3G_RPW; r++) {
+                const int row = row0 + r;
+                if (row < rows) Y[(size_t)e * rows + row] = 0.f;
+            }
+        return;
+    }
+
+    const int ngrp = in / K3_MXFP4_GROUP;
+    for (int r = 0; r < K3G_RPW; r++) {
+        const int row = row0 + r;
+        if (row >= rows) break;
+        const unsigned char *pr = m->p + (size_t)row * (in / 2);
+        const unsigned char *sr = m->s + (size_t)row * ngrp;
+
+        float acc = 0.f;
+        for (int base = 0; base < in; base += K3G_STEP) {
+            /* one uint2 = 8 packed bytes = 16 weights; the warp covers 512 */
+            const uint2 pv = *(const uint2 *)(pr + (base >> 1) + (lane << 3));
+            /* lanes 2g and 2g+1 are the two halves of group g, one shared scale */
+            const unsigned char sb = sr[(base / K3_MXFP4_GROUP) + (lane >> 1)];
+            if (sb == 255) continue;   /* NaN scale by spec: contributes nothing */
+            const float mult = exp2f((float)sb - 127.f);
+
+            float w[16];
+            const unsigned int lo = pv.x, hi = pv.y;
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const unsigned char b0 = (unsigned char)(lo >> (q * 8));
+                const unsigned char b1 = (unsigned char)(hi >> (q * 8));
+                w[q * 2 + 0]     = k3g_e2m1[b0 & 0x0F];   /* low nibble = EVEN */
+                w[q * 2 + 1]     = k3g_e2m1[b0 >> 4];
+                w[8 + q * 2 + 0] = k3g_e2m1[b1 & 0x0F];
+                w[8 + q * 2 + 1] = k3g_e2m1[b1 >> 4];
+            }
+
+            const float *xt = &xs[(size_t)((base >> 4) + lane) * K3G_PAD];
+            float s = 0.f;
+            #pragma unroll
+            for (int q = 0; q < 16; q++) s += w[q] * xt[q];
+            acc += s * mult;
+        }
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) Y[(size_t)e * rows + row] = acc;
+    }
+}
+
 __global__ static void k3g_mxfp4_gather(float *Y, const float *X, int xstride,
                                         const K3GQPtr *mats,
                                         int which, int in, int rows, int group)
@@ -567,6 +680,45 @@ __global__ static void k3g_mxfp4_gather(float *Y, const float *X, int xstride,
     }
     const float tot = k3g_block_sum(acc, sh);
     if (threadIdx.x == 0) Y[(size_t)e * rows + r] = tot;
+}
+
+/* Pick the fast expert matvec when its preconditions hold, else the generic one.
+ *
+ * The fast kernel assumes group 32, a K that is a whole number of 512-element steps,
+ * and 8-byte-aligned packed/scale bases - all true of every released K3 expert shape
+ * (K is 3584 or 3072, and every tensor size inside an expert run is a multiple of 8,
+ * on top of a 256-aligned device slot). A checkpoint that broke any of them would
+ * read misaligned or drop the tail, so this checks rather than assumes: the generic
+ * kernel stays in the binary as the correctness fallback, and both are gated by
+ * tools/gpu_conform.sh. */
+static void k3g_mxfp4_dispatch(cudaStream_t stream, float *Y, const float *X,
+                               int xstride, const K3GQPtr *mats, int which,
+                               int in, int rows, int nexp,
+                               const unsigned char *align_probe)
+{
+    /* K3_GPU_FORCE_GENERIC pins the fallback. It exists so the conformance gate can
+     * cover BOTH kernels on one fixture: without it the generic path would be dead
+     * code on every released shape, tested by nothing. Read once, not per call. */
+    static int force_generic = -1;
+    if (force_generic < 0) {
+        const char *ov = getenv("K3_GPU_FORCE_GENERIC");
+        force_generic = (ov && *ov && *ov != '0') ? 1 : 0;
+        if (force_generic)
+            fprintf(stderr, "k3_gpu: K3_GPU_FORCE_GENERIC set; using the fallback "
+                            "expert matvec\n");
+    }
+    const int fast = !force_generic && (K3_MXFP4_GROUP == 32) &&
+                     (in % K3G_STEP == 0) &&
+                     (((uintptr_t)align_probe & 7u) == 0);
+    if (fast) {
+        const dim3 grid((rows + K3G_RPB - 1) / K3G_RPB, nexp);
+        const size_t shmem = k3g_xs_floats(in) * sizeof(float);
+        k3g_mxfp4_gather_fast<<<grid, K3G_WARPS * 32, shmem, stream>>>(
+            Y, X, xstride, mats, which, in, rows);
+    } else {
+        k3g_mxfp4_gather<<<dim3(rows, nexp), 128, 128 * sizeof(float), stream>>>(
+            Y, X, xstride, mats, which, in, rows, K3_MXFP4_GROUP);
+    }
 }
 
 /* SiTU over per-expert banks laid out G[e][I], U[e][I]. */
@@ -1541,15 +1693,14 @@ static int k3g_moe_layer(K3Gpu *g, K3GLayer *gl, int L, int T)
          * activation (xstride I) - see the kernel comment for why that distinction
          * is load bearing. */
         mm_(g, g->zl, LT, xt, w->down, w->wdt, E, LT, 1);
-        k3g_mxfp4_gather<<<dim3(I, c->topk), 128, 128 * sizeof(float), g->cs>>>(
-            g->gu, g->zl, 0, g->d_qptr, 0 /* w1 */, LT, I, K3_MXFP4_GROUP);
-        k3g_mxfp4_gather<<<dim3(I, c->topk), 128, 128 * sizeof(float), g->cs>>>(
-            g->gu + (size_t)c->topk * I, g->zl, 0, g->d_qptr, 2 /* w3 */, LT, I,
-            K3_MXFP4_GROUP);
+        k3g_mxfp4_dispatch(g->cs, g->gu, g->zl, 0, g->d_qptr, 0 /* w1 */, LT, I,
+                           c->topk, g->e_arena);
+        k3g_mxfp4_dispatch(g->cs, g->gu + (size_t)c->topk * I, g->zl, 0, g->d_qptr,
+                           2 /* w3 */, LT, I, c->topk, g->e_arena);
         k3g_situ_banks<<<dim3(grid1(I, 256), c->topk), 256, 0, g->cs>>>(
             g->act, g->gu, g->gu + (size_t)c->topk * I, I, c->situ_b1, c->situ_b2);
-        k3g_mxfp4_gather<<<dim3(LT, c->topk), 128, 128 * sizeof(float), g->cs>>>(
-            g->edn, g->act, I, g->d_qptr, 1 /* w2 */, I, LT, K3_MXFP4_GROUP);
+        k3g_mxfp4_dispatch(g->cs, g->edn, g->act, I, g->d_qptr, 1 /* w2 */, I, LT,
+                           c->topk, g->e_arena);
 
         float *acct = g->accl + (size_t)t * LT;
         K3_CUDA_WARN(cudaMemsetAsync(acct, 0, (size_t)LT * sizeof(float), g->cs));

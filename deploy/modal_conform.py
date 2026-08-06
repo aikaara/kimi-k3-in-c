@@ -77,6 +77,12 @@ def conform(debug: bool = False) -> int:
         ({"K3_GPU_LAYERS": "3"},
          ["tools/gpu_conform.sh", "/tmp/conform_model",
           "--cache-gb", "0.01", "--vram-gb", "8"]),
+        # Leg 3: the FALLBACK expert matvec. Legs 1-2 take the fast path (the fixture
+        # is dimensioned to), so without this the generic kernel would be gated by
+        # nothing on every released shape.
+        ({"K3_GPU_FORCE_GENERIC": "1"},
+         ["tools/gpu_conform.sh", "/tmp/conform_model",
+          "--cache-gb", "0.01", "--vram-gb", "8"]),
     ]
     for extra, cmd in steps:
         label = (f"[{' '.join(f'{k}={v}' for k, v in extra.items())}] " if extra else "")

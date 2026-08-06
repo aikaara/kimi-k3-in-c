@@ -110,8 +110,19 @@ reduction does the same work with no `__syncthreads` on the critical path, and
 `__ldcs` streaming hints made no measurable difference at this working-set size (the
 L2 pressure they relieve is not yet the constraint).
 
-**The same four defects are in production `k3g_mxfp4_gather` today.** These are
-portable wins, not benchmark artifacts.
+**These are now in production** as `k3g_mxfp4_gather_fast`, plus a fifth defect the
+benchmark did not have and the production kernel did: it read packed bytes ONE AT A
+TIME in a scalar loop, where each lane can pull a `uint2` (8 bytes, 16 weights) in one
+instruction.
+
+A note on how nearly this shipped untested. The first re-gate passed both legs and
+proved nothing: the conformance fixture was 32 wide, the fast kernel requires a
+multiple of 512, so the dispatcher took the fallback on every call and reported green
+for code that never ran. The tell was that the logit deltas came back IDENTICAL TO THE
+DIGIT - and a genuinely different reduction order cannot reproduce a floating-point
+result exactly. The fixture is now 512 wide (the smallest width that takes the same
+path as the released 3584/3072 shapes) and a third leg pins the fallback via
+`K3_GPU_FORCE_GENERIC`, so neither kernel can rot into untested dead code.
 
 ### Still on the table
 
@@ -156,8 +167,11 @@ SRAM-resident, and bandwidth-trivial next to expert streaming.
 
 ## 6. Build order
 
-1. **Port the four measured fixes into `k3g_mxfp4_gather`** and re-gate with
-   `tools/gpu_conform.sh` (both legs must still pass). 15x at N=10, already measured.
+1. ~~**Port the four measured fixes into `k3g_mxfp4_gather`**~~ **DONE.** Landed as
+   `k3g_mxfp4_gather_fast` behind `k3g_mxfp4_dispatch`, which falls back to the
+   generic kernel when its preconditions (group 32, K a multiple of 512, 8-byte
+   aligned bases) do not hold. Gated on three legs: fast/full-span 3.884e-05,
+   fast/mid-split 1.967e-06, fallback 3.792e-05, all against a 1e-2 bar.
 2. **Hardware FP4 conversion** to kill the LUT serialisation.
 3. **CUTLASS block-scaled MMA** for the expert GEMM, with the load-time scale
    repacking. This is what lifts the N>=10 ceiling from 27% of roofline; everything

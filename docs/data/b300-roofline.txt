@@ -1,0 +1,21 @@
+# B300 kernel roofline, measured on Modal (sm_103) by benchmarks/b300_roofline.cu
+#
+# Q1 settles a 1.8x contradiction in the published Blackwell figures: STREAM triad is
+# reported as both 4.14 TB/s and 7.48 TB/s for B200. Triad is two reads and a write;
+# expert streaming is a near-pure sequential read, and the read number is the one that
+# governs. Note it takes ~8 blocks/SM to reach it: at 4/SM this device gives 4.78 TB/s,
+# which is plausibly where the lower published figure comes from.
+#
+# Q2 is the SHIPPED kernel shape (k3g_mxfp4_gather). Q2b is the same work after four
+# fixes, each measured separately:
+#   warp-per-row + SMEM activations + 16-expert grid   0.125 -> 0.628 TB/s at N=1
+#   padded SMEM (kill a 16-way bank conflict)          0.628 -> 0.902
+#   compile-time N (accumulators in registers)         0.902 -> 1.135
+#   rows-per-warp (amortise activation staging)        N=10: 0.152 -> 0.229
+# Cumulative: 8.4x at N=1, 15.3x at N=10. Not one exotic instruction involved.
+#
+# The N=16 regression in the last step is register pressure (acc[8][16] spills), and
+# it is the clue that the series has hit a real ceiling rather than another bug: see
+# the scalar-ceiling table in docs/B300-KERNELS.md. Past N~3, CUDA-core scalar code
+# cannot be memory-bound at any quality of implementation.
+#

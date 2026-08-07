@@ -454,14 +454,43 @@ int k3_st_open(K3St *s, const char *dir)
         b.cap = tot; s->strcap = pool ? pool : 1;
         for (int i = 0; i < nf; i++) {
             for (size_t j = 0; j < ss[i].b.n; j++) {
+                /* Bounds are CHECKED, not assumed. The sizes above are derived from the
+                 * same counters this loop walks, so a mismatch means one of them is
+                 * wrong - and silently writing past either buffer corrupts the heap and
+                 * surfaces as a segfault somewhere unrelated, which is exactly how this
+                 * cost several blind runs. */
+                if (b.n >= tot || s->strlen_ > pool) {
+                    fprintf(stderr, "k3_st: merge overflow at shard %d tensor %zu "
+                            "(n=%zu/%zu strlen=%zu/%zu)\n",
+                            i, j, b.n, tot, s->strlen_, pool);
+                    for (int q = i; q < nf; q++) {
+                        free(ss[q].b.t); free(ss[q].b.noff); free(ss[q].st.strpool);
+                    }
+                    free(ss); free(b.t); free(b.noff);
+                    k3_st_close(s); return -1;
+                }
                 const char *nm = ss[i].st.strpool + ss[i].b.noff[j];
                 const size_t nl = strlen(nm) + 1;
+                if (s->strlen_ + nl > pool) {
+                    fprintf(stderr, "k3_st: name pool overflow at shard %d tensor %zu "
+                            "(%zu + %zu > %zu)\n", i, j, s->strlen_, nl, pool);
+                    for (int q = i; q < nf; q++) {
+                        free(ss[q].b.t); free(ss[q].b.noff); free(ss[q].st.strpool);
+                    }
+                    free(ss); free(b.t); free(b.noff);
+                    k3_st_close(s); return -1;
+                }
                 memcpy(s->strpool + s->strlen_, nm, nl);
                 b.noff[b.n] = s->strlen_;
                 b.t[b.n] = ss[i].b.t[j];
                 s->strlen_ += nl;
                 b.n++;
             }
+        }
+        /* Frees moved OUT of the merge loop: freeing a shard's pool while later
+         * iterations still index the same array made any bug here look like heap
+         * corruption rather than a bounds error. */
+        for (int i = 0; i < nf; i++) {
             free(ss[i].b.t); free(ss[i].b.noff); free(ss[i].st.strpool);
         }
         free(ss);

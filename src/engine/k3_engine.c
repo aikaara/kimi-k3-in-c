@@ -427,10 +427,21 @@ K3Engine *k3_engine_open(const K3EngineOpts *opts, char *err, size_t errsz)
     e->max_pos = e->o.max_positions > 0 ? e->o.max_positions
                : (c->max_pos > 0 ? c->max_pos : K3_MAX_PROMPT + K3_MAX_GEN);
 
+    /* BOOT TIMING. 44 s elapsed between launch and the tokenizer banner on a real
+     * run and nothing in between printed, so the cost was invisible and unattributable.
+     * Each phase now reports, because a 45 s cold-start budget cannot be managed
+     * against a number nobody measures. */
+    double t_phase = now_s_();
+#define K3_PHASE(name) do { \
+        const double _n = now_s_(); \
+        fprintf(stderr, "boot: %-22s %6.2f s\n", (name), _n - t_phase); \
+        t_phase = _n; } while (0)
+
     if (k3_st_open(&e->st, e->o.model_dir) != 0) {
         err_(err, errsz, "cannot index shards under %s", e->o.model_dir);
         free(e); return NULL;
     }
+    K3_PHASE("shard index");
 
     const int NL = (e->o.layers > 0 && e->o.layers < c->n_layers) ? e->o.layers
                                                                   : c->n_layers;
@@ -451,6 +462,7 @@ K3Engine *k3_engine_open(const K3EngineOpts *opts, char *err, size_t errsz)
     if (!e->lay) { err_(err, errsz, "out of memory"); k3_st_close(&e->st); free(e); return NULL; }
 
     if (e->o.trunk_dir) {
+        K3_PHASE("model bind");
         if (k3_trunk_open(&e->trunk, e->o.trunk_dir, c,
                           (int64_t)(e->o.trunk_gb * 1e9)) != 0) {
             err_(err, errsz, "cannot open packed trunk at %s", e->o.trunk_dir);
@@ -486,10 +498,12 @@ K3Engine *k3_engine_open(const K3EngineOpts *opts, char *err, size_t errsz)
         err_(err, errsz, "expert cache init failed (budget %.1f GB)", e->o.cache_gb);
         goto fail_model;
     }
+    K3_PHASE("expert cache init");
 
     if (e->o.tok_dir) {
         k3_tok_load(&e->tok, e->o.tok_dir);   /* exits loudly on unreadable files */
         e->have_tok = 1;
+        K3_PHASE("tokenizer");
     }
 
     /* ---- sequence buffers, sized by the chunk ---- */
@@ -518,10 +532,12 @@ K3Engine *k3_engine_open(const K3EngineOpts *opts, char *err, size_t errsz)
 
     if (e->o.use_gpu >= 0) {
 #ifdef K3_USE_CUDA
+        K3_PHASE("pre-gpu");
         e->gpu = k3_gpu_open(e, &e->cfg, &e->st,
                              e->use_trunk ? &e->trunk : NULL, &e->cache,
                              &e->mb, e->lay, e->n_bound, e->mla_slot, e->n_mla,
                              e->o.use_gpu, e->o.vram_gb, err, errsz);
+        K3_PHASE("gpu open + placement");
         if (!e->gpu) goto fail_cache;
         e->gpu_dev = e->o.use_gpu;
         /* Split-brain, trunkless: the device owns layers [0..span) from its own

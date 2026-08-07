@@ -19,12 +19,12 @@ import subprocess
 
 import modal
 
-GPU = os.environ.get("K3_GPU", "A100-80GB")
+GPU = os.environ.get("K3_GPU", "B300")
 
 app = modal.App("kimi-k3-real")
 
 image = (
-    modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
+    modal.Image.from_registry("nvidia/cuda:13.1.0-devel-ubuntu24.04", add_python="3.12")
     .apt_install("build-essential", "make")
     .pip_install("numpy")
     .add_local_dir(
@@ -33,7 +33,7 @@ image = (
                 "docs/images", "docs/kimi-k3-tech-report.pdf", "__pycache__"],
     )
     .run_commands(
-        "cd /opt/k3 && make gpu CFLAGS='-O3 -std=gnu99 -Wall -Wextra -Wpointer-arith -Wshadow -Wvla -Wno-unused-parameter -mavx2 -mfma -fopenmp -ffp-contract=off'",
+        "cd /opt/k3 && make gpu-b300 CFLAGS='-O3 -std=gnu99 -Wall -Wextra -Wpointer-arith -Wshadow -Wvla -Wno-unused-parameter -mavx2 -mfma -fopenmp -ffp-contract=off'",
     )
 )
 
@@ -52,8 +52,8 @@ TRUNK_DIR = "/trunk"
     # 32 cores: the split-brain CPU span runs the oracle-gated OpenMP kernels over
     # ~50 layers of host-RAM trunk; its throughput scales with cores and memory
     # channels until RAM bandwidth saturates.
-    cpu=32,
-    memory=196608,   # 192 GB host RAM: pinned trunk layers + a large host expert cache
+    cpu=64,
+    memory=1_048_576,   # 1 TiB host RAM for the expert cache
     # Local NVMe scratch. The engine's I/O design assumes fast local storage: the
     # trunk streamer issues ONE large pread per layer, which is optimal on NVMe and
     # pathological on a FUSE network volume (measured: ~38 MB/s single-stream vs
@@ -62,53 +62,55 @@ TRUNK_DIR = "/trunk"
     ephemeral_disk=1_900_000,   # MiB
 )
 def run(prompt: str = "The capital of France is", gen: int = 8,
-        vram_gb: float = 76.0, cache_gb: float = 100.0,
+        vram_gb: float = 280.0, cache_gb: float = 700.0,
         max_positions: int = 4096) -> int:
     subprocess.run(["nvidia-smi", "-L"])
 
-    # ---- localise the data: volume -> /tmp NVMe, parallel workers ----
-    # Sixteen concurrent cp streams get volume-aggregate bandwidth (the same trick
-    # the staging download uses); one stream gets ~38 MB/s. Falls back to serving
-    # straight from the volumes if local disk is too small.
+    # ---- localise ONLY the packed trunk ----
+    # Boot needs the 113 GB resident set; the rest of the 1.56 TB is routed experts
+    # that stream on demand. Copying the whole checkpoint cost 41 MINUTES on the last
+    # run. The packed trunk is 109 GB of exactly those dense layers in one file, and
+    # the GPU backend now pins from it directly.
     import shutil, time
-    local_model = "/tmp/model"
+    local_trunk = "/tmp/trunk"
+    trunk_dir = TRUNK_DIR
     model_dir = MODEL_DIR
-    free_gb = shutil.disk_usage("/tmp").free / 1e9
-    need_gb = 1_600   # model only; the packed trunk is unused in split mode
-    if free_gb > need_gb:
+    if shutil.disk_usage("/tmp").free / 1e9 > 130:
         t0 = time.time()
-        os.makedirs(local_model, exist_ok=True)
+        os.makedirs(local_trunk, exist_ok=True)
         r = subprocess.run(
-            f"ls {MODEL_DIR} | xargs -P 16 -I{{}} cp -r {MODEL_DIR}/{{}} {local_model}/",
+            f"ls {TRUNK_DIR} | xargs -P 32 -I{{}} cp {TRUNK_DIR}/{{}} {local_trunk}/",
             shell=True)
         if r.returncode == 0:
-            model_dir = local_model
-            gb = sum(os.path.getsize(os.path.join(dp, f))
-                     for dp, _, fs in os.walk(local_model) for f in fs) / 1e9
-            print(f"localised {gb:.0f} GB to NVMe in {time.time()-t0:.0f}s "
-                  f"({gb/(time.time()-t0):.2f} GB/s)", flush=True)
-        else:
-            print("localise failed; serving from the volumes (slow)", flush=True)
-    else:
-        print(f"only {free_gb:.0f} GB local disk; serving from the volumes (slow)",
-              flush=True)
+            trunk_dir = local_trunk
+            gb = sum(os.path.getsize(os.path.join(local_trunk, f))
+                     for f in os.listdir(local_trunk)) / 1e9
+            print(f"localised {gb:.0f} GB trunk in {time.time()-t0:.0f}s", flush=True)
 
-    # Trunkless ON PURPOSE (split-brain): the engine binds the trunk resident in
-    # host RAM and frees the device-owned prefix after upload; the packed-trunk
-    # streamer's prefix-pinning is the wrong shape for a suffix span (its own
-    # anti-LRU design, one level down).
+    # The CLI is the right INSTRUMENT here: unlike the HTTP path it prints per-step
+    # timings, expert-cache hits/misses/evictions and the I/O share of wall clock -
+    # which is what actually tests the cache-thrash hypothesis rather than inferring
+    # it from a stopwatch.
     cmd = [
         "./bin/k3", model_dir,
+        "--trunk", trunk_dir,
         "--tok", MODEL_DIR,
         "--gpu", "0", "--vram-gb", str(vram_gb),
         "--cache-gb", str(cache_gb),
         "--max-positions", str(max_positions),
+        "--kv", "latent",
         "--prompt", prompt, "--gen", str(gen),
         "--incremental",
         "--out", "/tmp/k3_run.json",
     ]
+    # Register enough of the host expert cache that misses upload zero-copy instead
+    # of a 17.55 MB memcpy plus a stream sync each. Set on the server but not here,
+    # so the previous CLI run measured the slow path by accident.
+    env = dict(os.environ)
+    env.setdefault("K3_GPU_HOST_REGISTER_GB", "256")
+    env.setdefault("OMP_NUM_THREADS", "64")
     print("launching:", " ".join(cmd), flush=True)
-    r = subprocess.run(cmd, cwd="/opt/k3")
+    r = subprocess.run(cmd, cwd="/opt/k3", env=env)
     if os.path.exists("/tmp/k3_run.json"):
         print("\n--- k3_run.json ---")
         print(open("/tmp/k3_run.json").read())
@@ -117,7 +119,7 @@ def run(prompt: str = "The capital of France is", gen: int = 8,
 
 @app.local_entrypoint()
 def main(prompt: str = "The capital of France is", gen: int = 8,
-         vram_gb: float = 76.0, cache_gb: float = 100.0,
+         vram_gb: float = 280.0, cache_gb: float = 700.0,
          max_positions: int = 4096):
     rc = run.remote(prompt=prompt, gen=gen, vram_gb=vram_gb,
                     cache_gb=cache_gb, max_positions=max_positions)

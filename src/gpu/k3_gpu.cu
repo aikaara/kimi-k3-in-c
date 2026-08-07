@@ -853,14 +853,20 @@ static const void *tr_(const void *p, const void *hbase, size_t nbytes, void *db
     return (const unsigned char *)dbase + off;
 }
 
-#define TRF(field) do { d->field = (const float *)tr_(s->field, hb, nb, db); } while (0)
-#define TRV(field) do { d->field = tr_(s->field, hb, nb, db); } while (0)
+#define TRF(field) do { d->field = (const float *)tr_(s->field, hb, nb, db); \
+                        if (s->field && !d->field) bad = 1; } while (0)
+#define TRV(field) do { d->field = tr_(s->field, hb, nb, db);                \
+                        if (s->field && !d->field) bad = 1; } while (0)
 
 /* Rebuild a layer's weight structs with every pointer translated into the device
  * region. The host structs stay untouched; the device copies alias the SAME bytes. */
-static void k3g_translate_layer(K3GLayer *gl, const K3LayerBind *hb_lay,
-                                const void *hb, size_t nb, void *db)
+static int k3g_translate_layer(K3GLayer *gl, const K3LayerBind *hb_lay,
+                               const void *hb, size_t nb, void *db)
 {
+    /* tr_() returns NULL for an out-of-range offset. Silently storing that
+     * hands a null weight pointer to a kernel, which is an MMU fault at best
+     * and silent corruption at worst, so the caller is told. */
+    int bad = 0;
     {   K3KdaW *d = &gl->kda; const K3KdaW *s = &hb_lay->kda;
         *d = *s;
         TRV(q); TRV(k); TRV(v);
@@ -893,6 +899,7 @@ static void k3g_translate_layer(K3GLayer *gl, const K3LayerBind *hb_lay,
         d->mla = s->mla ? &gl->mla : NULL;
         d->moe = s->moe ? &gl->moe : NULL;
     }
+    return bad ? -1 : 0;
 }
 #undef TRF
 #undef TRV
@@ -1074,7 +1081,11 @@ static K3GLayer *k3g_layer(K3Gpu *g, int L)
             return NULL;
         }
         cudaEventRecord(g->ring_done[slot], g->us);
-        k3g_translate_layer(gl, src, base, nb, g->ring[slot]);
+        if (k3g_translate_layer(gl, src, base, nb, g->ring[slot]) != 0) {
+            fprintf(stderr, "k3_gpu: layer %d translation out of range\n", L);
+            if (used_own) k3_bind_free(&own);
+            return NULL;
+        }
         if (k3g_stash_bias(g, gl, src) != 0) {
             if (used_own) k3_bind_free(&own);
             return NULL;
@@ -1407,32 +1418,55 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
          * it holds exactly the 109 GB of dense per-layer weights in one file at
          * known offsets, against 113 GB of the same tensors scattered through a
          * 1.56 TB shard set whose other 92% is routed experts this loop never
-         * touches. On a network filesystem that difference is the whole cold start -
-         * it is why the deploy was copying 1.56 TB locally to then read 113 GB.
-         * The transient host blob is freed after upload either way. */
+         * touches. On a network filesystem that difference is the whole cold start.
+         *
+         * A TRUNK-BOUND LAYER HAS NO BLOB. The streamer points its tensors into its
+         * own pinned slot, so K3LayerBind.blob is NULL and .nbytes is 0; uploading
+         * from those directly translated every pointer against a zero-length region
+         * and faulted the GPU (XID 31, FAULT_PDE). k3g_host_region() exists to
+         * locate the real base and extent, whichever binder produced the layer. */
         K3LayerBind own; memset(&own, 0, sizeof own);
+        const unsigned char *hbase = NULL;
+        size_t hbytes = 0;
         int from_trunk = 0;
-        if (g->trunk && Lx < g->trunk->n_layers) {
-            if (k3_trunk_bind(g->trunk, c, Lx, &g->lay[Lx]) == 0) {
-                own = g->lay[Lx];
-                from_trunk = 1;
+
+        if (g->trunk && Lx < g->trunk->n_layers &&
+            k3_trunk_bind(g->trunk, c, Lx, &g->lay[Lx]) == 0 &&
+            k3g_host_region(g, Lx, &g->lay[Lx], &hbase, &hbytes) == 0 && hbytes) {
+            own = g->lay[Lx];
+            from_trunk = 1;
+        }
+        if (!from_trunk) {
+            if (k3_bind_layer(g->st, c, Lx, &own) != 0) {
+                snprintf(err, errsz, "bind failed at layer %d (no usable trunk, and "
+                         "the shard set could not supply it)", Lx);
+                return -1;
             }
+            hbase = (const unsigned char *)own.blob;
+            hbytes = own.nbytes;
         }
-        if (!from_trunk && k3_bind_layer(g->st, c, Lx, &own) != 0) {
-            snprintf(err, errsz, "bind failed at layer %d (no trunk, and the shard "
-                     "set could not supply it)", Lx);
+        if (!hbase || !hbytes) {
+            snprintf(err, errsz, "layer %d produced an empty host region (%p, %zu)",
+                     Lx, (const void *)hbase, hbytes);
+            if (!from_trunk) k3_bind_free(&own);
             return -1;
         }
-        if (cudaMalloc(&g->L[Lx].blob, own.nbytes) != cudaSuccess ||
-            cudaMemcpy(g->L[Lx].blob, own.blob, own.nbytes,
+
+        if (cudaMalloc(&g->L[Lx].blob, hbytes) != cudaSuccess ||
+            cudaMemcpy(g->L[Lx].blob, hbase, hbytes,
                        cudaMemcpyHostToDevice) != cudaSuccess) {
-            snprintf(err, errsz, "uploading layer %d (%zu bytes) failed",
-                     Lx, own.nbytes);
-            k3_bind_free(&own);
+            snprintf(err, errsz, "uploading layer %d (%zu bytes) failed", Lx, hbytes);
+            if (!from_trunk) k3_bind_free(&own);
             return -1;
         }
-        g->L[Lx].nbytes = own.nbytes;
-        k3g_translate_layer(&g->L[Lx], &own, own.blob, own.nbytes, g->L[Lx].blob);
+        g->L[Lx].nbytes = hbytes;
+        if (k3g_translate_layer(&g->L[Lx], &own, hbase, hbytes,
+                                g->L[Lx].blob) != 0) {
+            snprintf(err, errsz, "layer %d has a tensor outside its host region; "
+                     "refusing to run with pointers that would fault", Lx);
+            if (!from_trunk) k3_bind_free(&own);
+            return -1;
+        }
         if (k3g_stash_bias(g, &g->L[Lx], &own) != 0) {
             snprintf(err, errsz, "oom");
             if (!from_trunk) k3_bind_free(&own);

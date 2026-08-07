@@ -1,0 +1,41 @@
+674176 routed draws, 458 positions, 12 prompts
+consumed 674176 of 674176 draws (OK)
+positions with != 92 distinct layers: 0 (OK)
+positions per prompt: 28, 49, 26, 48, 45, 37, 39, 37, 30, 42, 42, 35
+
+resident set: 9323 experts (163.6 GB), covering 49.8% of all draws
+
+  B=   1 within   union     1472  miss      739   12.971 GB/token  PCIe ceiling     4.9 tok/s  DRAM ceiling    33.6
+  B=   1 across   union     1472  miss      771   13.525 GB/token  PCIe ceiling     4.7 tok/s  DRAM ceiling    32.2
+
+  B=   2 within   union     2388  miss     1307   11.471 GB/token  PCIe ceiling     5.6 tok/s  DRAM ceiling    38.0
+  B=   2 across   union     2833  miss     1395   12.237 GB/token  PCIe ceiling     5.2 tok/s  DRAM ceiling    35.6
+
+  B=   4 within   union     3865  miss     2303   10.103 GB/token  PCIe ceiling     6.3 tok/s  DRAM ceiling    43.1
+  B=   4 across   union     5342  miss     2830   12.413 GB/token  PCIe ceiling     5.2 tok/s  DRAM ceiling    35.1
+
+  B=   8 within   union     6288  miss     4048    8.879 GB/token  PCIe ceiling     7.2 tok/s  DRAM ceiling    49.1
+  B=   8 across   union     9781  miss     5563   12.201 GB/token  PCIe ceiling     5.2 tok/s  DRAM ceiling    35.7
+
+  B=  16 within   union    10370  miss     7148    7.840 GB/token  PCIe ceiling     8.2 tok/s  DRAM ceiling    55.6
+  B=  16 across    (no full ticks)
+
+  B=  32 within   union    16570  miss    12182    6.680 GB/token  PCIe ceiling     9.6 tok/s  DRAM ceiling    65.3
+  B=  32 across    (no full ticks)
+
+  B=  64 within    (no full ticks)
+  B=  64 across    (no full ticks)
+
+
+--- union growth per position, the number that decides batching ---
+   B  within/pos  across/pos
+   1        1472        1472
+   2        1194        1416
+   4         966        1336
+   8         786        1223
+  16         648         nan
+  32         518         nan
+
+across-user union grows 1472 -> 1416 -> 1336 -> 1222 per position: essentially
+LINEAR. Batching unrelated users does not shrink the per-tick expert set, so it
+does not reduce bytes/token. within-sequence batching does (1472 -> 518).

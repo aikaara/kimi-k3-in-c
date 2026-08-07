@@ -410,6 +410,16 @@ int k3_st_open(K3St *s, const char *dir)
         if (nthreads < 1) nthreads = 1;
         if (nthreads > nf) nthreads = nf;
 
+        /* scan_shard also stores the shard's descriptors as s->fd[shard] and
+         * s->dfd[shard]. A scratch K3St has neither array, which segfaulted on the
+         * first run. Alias the REAL arrays: every thread writes its own index, so the
+         * sharing is safe, and only strpool stays per-shard. These aliases are never
+         * freed from the scratch - k3_st_close owns them. */
+        for (int i = 0; i < nf; i++) {
+            ss[i].st.fd = s->fd;
+            ss[i].st.dfd = s->dfd;
+            ss[i].st.nshard = nf;
+        }
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1)
 #endif

@@ -1,0 +1,98 @@
+# measured on Modal B300:6, benchmarks/p2p_probe.cu
+# Does expert-parallel K3 have a link fast enough to exchange
+# activations 92 times per token?
+
+=== devices ===
+GPU 0: NVIDIA B300 SXM6 AC (UUID: GPU-1fb83ca2-71ff-2425-1857-838751fd2530)
+GPU 1: NVIDIA B300 SXM6 AC (UUID: GPU-044c89d9-0d2e-0a10-5b26-f6e935aa108b)
+GPU 2: NVIDIA B300 SXM6 AC (UUID: GPU-58b1f0df-5682-d3aa-fdd5-9459d948e0a5)
+GPU 3: NVIDIA B300 SXM6 AC (UUID: GPU-bb864f47-1a2c-f061-c944-4246b58b68a8)
+GPU 4: NVIDIA B300 SXM6 AC (UUID: GPU-b38ab32a-4b11-729c-94be-ed9c5c075389)
+GPU 5: NVIDIA B300 SXM6 AC (UUID: GPU-772b7048-efe3-c8e0-3531-5b2935f02cff)
+
+=== memory ===
+index, memory.total [MiB], memory.free [MiB]
+0, 275040 MiB, 274110 MiB
+1, 275040 MiB, 274110 MiB
+2, 275040 MiB, 274110 MiB
+3, 275040 MiB, 274110 MiB
+4, 275040 MiB, 274110 MiB
+5, 275040 MiB, 274110 MiB
+
+=== topology ===
+	[4mGPU0	GPU1	GPU2	GPU3	GPU4	GPU5	CPU Affinity	NUMA Affinity	GPU NUMA ID[0m
+Failed to run topology matrix
+
+
+=== nvlink status ===
+GPU 0: NVIDIA B300 SXM6 AC (UUID: GPU-1fb83ca2-71ff-2425-1857-838751fd2530)
+	 Link 0: 53.125 GB/s
+	 Link 1: 53.125 GB/s
+	 Link 2: 53.125 GB/s
+	 Link 3: 53.125 GB/s
+	 Link 4: 53.125 GB/s
+	 Link 5: 53.125 GB/s
+	 Link 6: 53.125 GB/s
+	 Link 7: 53.125 GB/s
+	 Link 8: 53.125 GB/s
+	 Link 9: 53.125 GB/s
+	 Link 10: 53.125 GB/s
+	 Link 11: 53.125 GB/s
+	 Link 12: 53.125 GB/s
+	 Link 13: 53.125 GB/s
+	 Link 14: 53.125 GB/s
+	 Link 15: 53.125 GB/s
+	 Link 16: 53.125 GB/s
+	 Link 17: 53.125 GB/s
+GPU 1: NVIDIA B300 SXM6 AC (UUID: GPU-044c89d9-0d2e-0a10-5b26-f6e935aa108b)
+	 Link 0: 53.125 GB/s
+	 Link 1: 53.125 GB/s
+	 Link 2: 53.125 GB/s
+	 Link 3: 53.125 GB/s
+	 Link 4: 53.125 GB/s
+	 Link 5: 53.125 GB/s
+	 Link 6: 53.125 GB/s
+	 Link 7: 53.125 GB/s
+	 Link 8: 53.125 GB/s
+	 Link 9: 53.125 GB/s
+	 Link 10: 53.125 GB/s
+	 Link 11: 53.125 GB/s
+	 Link 12: 53.125 GB/s
+	 Link 13: 53.125 GB/s
+	 Link 14: 53.125 GB/s
+	 Link 15: 53.125 GB/s
+	 Link 16: 53.125 GB/s
+	 Link 17: 53.125 GB/s
+GPU 2: NVIDIA B300 SXM6 AC (UUID: GPU-58b1f0df-5682-d3aa-fdd5-9459d948e0a5)
+	 Link 0: 53.125 GB/s
+
+=== peer-to-peer bandwidth ===
+devices: 6
+
+peer access matrix (canAccessPeer):
+       0   1   2   3   4   5
+  0    -   1   1   1   1   1
+  1    1   -   1   1   1   1
+  2    1   1   -   1   1   1
+  3    1   1   1   -   1   1
+  4    1   1   1   1   -   1
+  5    1   1   1   1   1   -
+
+BULK 256 MB, device 0 -> peer:
+  0 -> 1 :   751.8 GB/s
+  0 -> 2 :   751.7 GB/s
+  0 -> 3 :   752.3 GB/s
+  0 -> 4 :   753.4 GB/s
+  0 -> 5 :   752.2 GB/s
+
+ACTIVATION 28 KB, device 0 -> peer (92 of these per token):
+  0 -> 1 :    8.2 us each   ->   0.76 ms per token for 92 layers
+  0 -> 2 :    8.2 us each   ->   0.75 ms per token for 92 layers
+  0 -> 3 :    8.2 us each   ->   0.75 ms per token for 92 layers
+  0 -> 4 :    8.2 us each   ->   0.76 ms per token for 92 layers
+  0 -> 5 :    8.2 us each   ->   0.76 ms per token for 92 layers
+
+BROADCAST 28 KB to all 5 peers (one MoE layer's dispatch):
+    38.0 us per broadcast ->   3.50 ms per token for 92 layers
+  (at 300 tok/s aggregate a token has 3.33 ms of TOTAL budget)
+

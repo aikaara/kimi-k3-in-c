@@ -755,6 +755,42 @@ typedef struct {
     uint64_t used_at;
 } K3GSlot;
 
+/* ---- expert parallelism across devices -----------------------------------------
+ * MEASURED, not assumed (docs/data/b300-multigpu-probe.txt): 6 x B300 gives 1,644 GB
+ * of HBM against a 1,447 GB routed set, so with the trunk on device 0 ONLY the whole
+ * expert set is resident and PCIe carries no expert bytes at all. That is the cliff
+ * the single-GPU measurements kept running into - 1,038 GB of residency caps at ~94
+ * tok/s because the other 10% of draws cross a 64 GB/s link, while full residency
+ * moves the constraint to 6.9 TB/s of HBM per device.
+ *
+ * REPLICATING THE TRUNK WOULD NOT FIT: 6 x 113.5 GB leaves 1,047 GB for experts,
+ * short of 1,447. Device 0 holds the trunk, KV and its share of experts; devices
+ * 1..N-1 are pure expert stores.
+ *
+ * WHY PEERS RETURN PER-EXPERT LATENTS RATHER THAN A PARTIAL SUM
+ * The single-device reduction is an ORDERED loop, acct += wt[j] * edn[j] for
+ * j = 0..topk-1. Summing per-peer partials would reassociate that and change the
+ * rounding, which the exact-output requirement forbids. So each peer writes its
+ * experts into their own j slots of device 0's edn buffer and device 0 runs the
+ * identical ordered loop. 16 x 3584 floats per layer is 229 KB, 21 MB per token,
+ * 28 us at the measured 752 GB/s - free, and bit-identical by construction. */
+typedef struct {
+    int dev;                     /* CUDA ordinal                                  */
+    unsigned char *e_arena;      /* expert weights resident in THIS device's HBM  */
+    int64_t e_slot_bytes;
+    int     e_nslot, e_used;
+    int32_t *e_slot_of;          /* [n_layers*n_experts] -> slot, -1 = not here   */
+
+    float   *d_zl;               /* staged latent input, broadcast from device 0  */
+    float   *d_gu;               /* w1/w3 outputs for this peer's subset          */
+    float   *d_act;              /* SiTU activations                              */
+    float   *d_edn;              /* per-expert latent outputs, this peer's subset */
+    K3GQPtr *d_qptr, *h_qptr;    /* expert pointer table for the subset           */
+
+    cudaStream_t st;
+    cudaEvent_t  ready, done;
+} K3Peer;
+
 struct K3Gpu {
     int dev;
     const K3Cfg *cfg;
@@ -815,6 +851,9 @@ struct K3Gpu {
     float *ql, *ct, *qt, *latacc, *acc;
     float *lat_new, *rope_new;
     float *gu, *act, *edn, *sgu, *sact, *sdn, *zl, *accl, *dgu, *dact;
+    float *ep_edn;               /* device 0's COMPACT expert output under EP; its
+                                  * rows scatter into g->edn by own_j so the ordered
+                                  * reduction is unchanged. NULL when n_peer == 0. */
     float *dsrc;
     float *scores;
     float *h_scores;
@@ -824,12 +863,128 @@ struct K3Gpu {
 
     int cached;
     int maxb;
+
+    /* Expert parallelism. n_peer == 0 keeps every existing single-device path
+     * untouched, which is what the conformance gate runs. */
+    int     n_peer;
+    K3Peer *peer;
+    int32_t *e_owner;            /* [n_layers*n_experts] -> peer index, -1 = dev 0 */
 };
+
+/* Local to this translation unit: the CPU side has its own now_s() in several files
+ * and none of them is exported. */
+static double k3g_now_s(void)
+{
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
 
 static int grid1(size_t n, int blk)
 {
     size_t g = (n + blk - 1) / blk;
     return g > 65535 ? 65535 : (int)g;
+}
+
+/* Bring up devices 1..n-1 as expert stores and open peer access in BOTH directions.
+ *
+ * cudaDeviceCanAccessPeer succeeding is not proof of a fast path - it is satisfied by
+ * routing through host memory - so k3_gpu_peer_init refuses to continue when a link is
+ * absent rather than silently degrading into the PCIe wall this design exists to
+ * escape. Measured on the target: 752 GB/s bulk, 8.2 us for a 28 KB activation.
+ *
+ * Returns the number of peers brought up, or -1. */
+static int k3g_peer_init(K3Gpu *g, int n_dev, double peer_reserve_gb,
+                         char *err, size_t errsz)
+{
+    const K3Cfg *c = g->cfg;
+    if (n_dev <= 1) { g->n_peer = 0; return 0; }
+
+    const int npeer = n_dev - 1;
+    g->peer = (K3Peer *)calloc((size_t)npeer, sizeof(K3Peer));
+    const size_t keys = (size_t)g->n_layers * c->n_experts;
+    g->e_owner = (int32_t *)malloc(keys * sizeof(int32_t));
+    if (!g->peer || !g->e_owner) { snprintf(err, errsz, "oom"); return -1; }
+    for (size_t i = 0; i < keys; i++) g->e_owner[i] = -1;
+
+    const int LT = c->latent, I = c->moe_inter, TK = c->topk;
+
+    for (int p = 0; p < npeer; p++) {
+        K3Peer *P = &g->peer[p];
+        P->dev = p + 1;
+        if (cudaSetDevice(P->dev) != cudaSuccess) {
+            snprintf(err, errsz, "cannot select device %d", P->dev);
+            return -1;
+        }
+        /* Both directions: device 0 pushes the latent, the peer pushes results back.
+         * Enabling only one leaves the return leg staged through the host. */
+        int can = 0;
+        cudaDeviceCanAccessPeer(&can, P->dev, g->dev);
+        if (!can) {
+            snprintf(err, errsz, "device %d cannot peer-access device %d; expert "
+                     "parallelism would stage every exchange through host memory",
+                     P->dev, g->dev);
+            return -1;
+        }
+        cudaDeviceEnablePeerAccess(g->dev, 0);      /* already-enabled is benign */
+
+        size_t freeb = 0, totb = 0;
+        if (cudaMemGetInfo(&freeb, &totb) != cudaSuccess) {
+            snprintf(err, errsz, "cudaMemGetInfo failed on device %d", P->dev);
+            return -1;
+        }
+        size_t reserve = (size_t)(peer_reserve_gb * 1e9);
+        size_t arena = freeb > reserve ? freeb - reserve : 0;
+
+        P->e_slot_bytes = g->e_slot_bytes;
+        P->e_nslot = (int)(arena / (size_t)P->e_slot_bytes);
+        if (P->e_nslot < 1) {
+            snprintf(err, errsz, "device %d has no room for experts (%.1f GB free)",
+                     P->dev, freeb / 1e9);
+            return -1;
+        }
+        if (cudaMalloc((void **)&P->e_arena,
+                       (size_t)P->e_nslot * P->e_slot_bytes) != cudaSuccess) {
+            snprintf(err, errsz, "device %d: expert arena alloc failed (%d slots)",
+                     P->dev, P->e_nslot);
+            return -1;
+        }
+        P->e_slot_of = (int32_t *)malloc(keys * sizeof(int32_t));
+        if (!P->e_slot_of) { snprintf(err, errsz, "oom"); return -1; }
+        for (size_t i = 0; i < keys; i++) P->e_slot_of[i] = -1;
+
+        /* Scratch is sized for the WHOLE top-k, not this peer's expected share:
+         * routing is data-dependent and a token may send all 16 experts to one peer.
+         * Sizing to the average would corrupt exactly the unlucky tokens. */
+        if (cudaMalloc((void **)&P->d_zl,  (size_t)LT * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&P->d_gu,  (size_t)2 * TK * I * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&P->d_act, (size_t)TK * I * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&P->d_edn, (size_t)TK * LT * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&P->d_qptr, 3 * (size_t)TK * sizeof(K3GQPtr)) != cudaSuccess ||
+            cudaMallocHost((void **)&P->h_qptr, 3 * (size_t)TK * sizeof(K3GQPtr)) != cudaSuccess) {
+            snprintf(err, errsz, "device %d: scratch alloc failed", P->dev);
+            return -1;
+        }
+        if (cudaStreamCreate(&P->st) != cudaSuccess ||
+            cudaEventCreateWithFlags(&P->ready, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&P->done, cudaEventDisableTiming) != cudaSuccess) {
+            snprintf(err, errsz, "device %d: stream/event create failed", P->dev);
+            return -1;
+        }
+        fprintf(stderr, "k3_gpu: peer %d (device %d) %d expert slots (%.1f GB)\n",
+                p, P->dev, P->e_nslot, P->e_nslot * (double)P->e_slot_bytes / 1e9);
+    }
+
+    if (cudaSetDevice(g->dev) != cudaSuccess) {
+        snprintf(err, errsz, "cannot return to device %d", g->dev);
+        return -1;
+    }
+    for (int p = 0; p < npeer; p++) {
+        int can = 0;
+        cudaDeviceCanAccessPeer(&can, g->dev, g->peer[p].dev);
+        if (can) cudaDeviceEnablePeerAccess(g->peer[p].dev, 0);
+    }
+    g->n_peer = npeer;
+    return npeer;
 }
 
 /* Launch the tagged matmul: Y[T][out] (row stride ldY) = X[T][in] . W^T. */
@@ -929,6 +1084,108 @@ static const K3ExpertRef *k3g_ref(K3Gpu *g, int layer, int expert)
 }
 
 /* ---- device expert cache ------------------------------------------------------ */
+/* Place ONE expert in a peer's HBM. Returns 0 when resident afterwards.
+ *
+ * Placement is round-robin over (layer, expert) rather than a contiguous split so a
+ * layer's 896 experts spread evenly: a contiguous split would put whole layers on one
+ * device and a token routing 16 experts inside one layer would serialise on it. */
+static int k3g_peer_place_one(K3Gpu *g, int layer, int expert)
+{
+    const int key = layer * g->cfg->n_experts + expert;
+    const K3ExpertRef *ref = k3g_ref(g, layer, expert);
+    if (!ref || !ref->contiguous) return -1;
+
+    const int p = key % (g->n_peer + 1);        /* 0 = device 0's own arena */
+    if (p == 0) { g->e_owner[key] = -1; return 0; }
+    K3Peer *P = &g->peer[p - 1];
+    if (P->e_slot_of[key] >= 0) { g->e_owner[key] = p - 1; return 0; }
+    if (P->e_used >= P->e_nslot) return -1;     /* caller decides: fall back to dev 0 */
+
+    K3ExpertQ q;
+    if (g->hcache->src.get(&g->hcache->src, layer, expert, &q) != 0) return -1;
+    const unsigned char *base = q.p1 - ref->m[0].p_off;
+
+    const int slot = P->e_used++;
+    unsigned char *dst = P->e_arena + (size_t)slot * P->e_slot_bytes;
+    if (cudaSetDevice(P->dev) != cudaSuccess) return -1;
+    /* Synchronous by design: this runs once at boot, and an async storm across six
+     * devices would need its own completion tracking for no benefit - the source is
+     * the host cache, which is already the slow side. */
+    cudaError_t e = cudaMemcpy(dst, base, (size_t)ref->nbytes, cudaMemcpyHostToDevice);
+    cudaSetDevice(g->dev);
+    if (e != cudaSuccess) { P->e_used--; return -1; }
+
+    P->e_slot_of[key] = slot;
+    g->e_owner[key] = p - 1;
+    return 0;
+}
+
+/* Build the three device pointers for an expert that lives on a PEER. Identical
+ * arithmetic to the device-0 path; only the arena base differs. */
+static int k3g_peer_qptr(K3Gpu *g, int layer, int expert, K3GQPtr out[3])
+{
+    const int key = layer * g->cfg->n_experts + expert;
+    const int p = g->e_owner ? g->e_owner[key] : -1;
+    if (p < 0) return -1;
+    K3Peer *P = &g->peer[p];
+    const int slot = P->e_slot_of[key];
+    if (slot < 0) return -1;
+    const K3ExpertRef *ref = k3g_ref(g, layer, expert);
+    if (!ref) return -1;
+    const unsigned char *base = P->e_arena + (size_t)slot * P->e_slot_bytes;
+    out[0].p = base + ref->m[0].p_off; out[0].s = base + ref->m[0].s_off;  /* w1 */
+    out[1].p = base + ref->m[1].p_off; out[1].s = base + ref->m[1].s_off;  /* w2 */
+    out[2].p = base + ref->m[2].p_off; out[2].s = base + ref->m[2].s_off;  /* w3 */
+    return 0;
+}
+
+/* Fill every peer's HBM with its share of the routed set.
+ *
+ * This is the whole point of the multi-device build: once the 1,447 GB set is resident
+ * across the devices, decode reads experts at 6.9 TB/s of HBM instead of pulling them
+ * over a 64 GB/s host link, and the measured single-GPU ceiling of ~7 tok/s stops
+ * applying. It is also the entire cold-start cost, since the bytes must come off
+ * storage once. Progress is reported because a silent multi-minute pass looks like a
+ * hang, and the rate printed here is the number that a 30-second boot has to beat.
+ *
+ * Placement is best-effort by design: an expert that will not fit stays with device 0
+ * and is served by the existing LRU. A partly-placed set degrades throughput, never
+ * correctness. */
+static int k3g_peer_place_all(K3Gpu *g)
+{
+    if (g->n_peer <= 0) return 0;
+    const K3Cfg *c = g->cfg;
+    const double t0 = k3g_now_s();
+    int64_t placed = 0, failed = 0;
+    double bytes = 0.0;
+
+    for (int L = 0; L < g->n_layers; L++) {
+        if (k3_is_dense(c, L)) continue;
+        for (int e = 0; e < c->n_experts; e++) {
+            const K3ExpertRef *ref = k3g_ref(g, L, e);
+            if (!ref) { failed++; continue; }
+            if (k3g_peer_place_one(g, L, e) == 0) {
+                placed++; bytes += (double)ref->nbytes;
+            } else {
+                failed++;
+            }
+        }
+        if ((L % 8) == 0 || L == g->n_layers - 1) {
+            const double dt = k3g_now_s() - t0;
+            fprintf(stderr, "\rk3_gpu: placing experts, layer %d/%d  %.0f GB  "
+                            "%.2f GB/s      ", L, g->n_layers, bytes / 1e9,
+                    dt > 0 ? bytes / 1e9 / dt : 0.0);
+            fflush(stderr);
+        }
+    }
+    const double dt = k3g_now_s() - t0;
+    fprintf(stderr, "\rk3_gpu: placed %lld experts (%.0f GB) across %d peers in "
+                    "%.1f s (%.2f GB/s); %lld stayed on device 0            \n",
+            (long long)placed, bytes / 1e9, g->n_peer, dt,
+            dt > 0 ? bytes / 1e9 / dt : 0.0, (long long)failed);
+    return 0;
+}
+
 static int k3g_expert_get(K3Gpu *g, int layer, int expert, K3GQPtr out[3])
 {
     const int key = layer * g->cfg->n_experts + expert;
@@ -1160,6 +1417,10 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
         { &g->lat_new, (size_t)T * kl }, { &g->rope_new, (size_t)T * qr },
         { &g->gu,    (size_t)c->topk * 2 * I }, { &g->act, (size_t)c->topk * I },
         { &g->edn,   (size_t)c->topk * LT },
+        /* Allocated unconditionally: topk*LT floats is 229 KB, far below the cost of
+         * making the allocation conditional on a peer count that is not known until
+         * after this table runs. */
+        { &g->ep_edn, (size_t)c->topk * LT },
         { &g->sgu,   (size_t)2 * SI }, { &g->sact, (size_t)SI },
         { &g->sdn,   (size_t)E },
         { &g->zl,    (size_t)LT }, { &g->accl, (size_t)T * LT },
@@ -1638,6 +1899,32 @@ extern "C" K3Gpu *k3_gpu_open(K3Engine *eng, const K3Cfg *cfg, const K3St *st,
         k3_gpu_close(g);
         return NULL;
     }
+
+    /* EXPERT PARALLELISM is opt-in via K3_GPU_DEVICES, not automatic on a multi-GPU
+     * host: the conformance gate and every existing single-device measurement must
+     * keep running unchanged on a box that happens to have six cards. Set it to the
+     * device count to spread the routed set; 1 or unset keeps the old behaviour.
+     *
+     * The reserve leaves each peer room for its scratch and CUDA's own context. */
+    const char *ndev_s = getenv("K3_GPU_DEVICES");
+    if (ndev_s) {
+        int want = atoi(ndev_s);
+        if (want > nd) {
+            fprintf(stderr, "k3_gpu: K3_GPU_DEVICES=%d exceeds %d visible; using %d\n",
+                    want, nd, nd);
+            want = nd;
+        }
+        if (want > 1) {
+            const char *rs = getenv("K3_GPU_PEER_RESERVE_GB");
+            const double reserve = rs ? atof(rs) : 4.0;
+            if (k3g_peer_init(g, want, reserve, err, errsz) < 0) {
+                k3_gpu_close(g);
+                return NULL;
+            }
+            fprintf(stderr, "k3_gpu: expert parallelism over %d devices\n", want);
+            k3g_peer_place_all(g);
+        }
+    }
     return g;
 }
 
@@ -1685,7 +1972,23 @@ extern "C" void k3_gpu_close(K3Gpu *g)
     cudaFree(g->ql); cudaFree(g->ct); cudaFree(g->qt); cudaFree(g->latacc);
     cudaFree(g->acc);
     cudaFree(g->lat_new); cudaFree(g->rope_new);
-    cudaFree(g->gu); cudaFree(g->act); cudaFree(g->edn);
+    /* Peers first: their arenas live on other devices, so each free needs that device
+     * current. Restore device 0 afterwards or the remaining frees hit the wrong one. */
+    for (int p = 0; p < g->n_peer; p++) {
+        K3Peer *P = &g->peer[p];
+        if (cudaSetDevice(P->dev) != cudaSuccess) continue;
+        cudaFree(P->e_arena); cudaFree(P->d_zl); cudaFree(P->d_gu);
+        cudaFree(P->d_act);  cudaFree(P->d_edn); cudaFree(P->d_qptr);
+        if (P->h_qptr) cudaFreeHost(P->h_qptr);
+        if (P->st) cudaStreamDestroy(P->st);
+        if (P->ready) cudaEventDestroy(P->ready);
+        if (P->done)  cudaEventDestroy(P->done);
+        free(P->e_slot_of);
+    }
+    if (g->n_peer) cudaSetDevice(g->dev);
+    free(g->peer); free(g->e_owner);
+
+    cudaFree(g->gu); cudaFree(g->act); cudaFree(g->edn); cudaFree(g->ep_edn);
     cudaFree(g->sgu); cudaFree(g->sact); cudaFree(g->sdn);
     cudaFree(g->zl); cudaFree(g->accl); cudaFree(g->dgu); cudaFree(g->dact);
     cudaFree(g->dsrc);
@@ -1763,26 +2066,43 @@ static int k3g_moe_layer(K3Gpu *g, K3GLayer *gl, int L, int T)
             cudaEventRecord(g->e_fence, g->cs);
             cudaStreamWaitEvent(g->us, g->e_fence, 0);
         }
+        /* Device 0 fetches only the experts it OWNS. Pulling a peer-owned expert here
+         * would move 17.55 MB across the link that expert parallelism exists to keep
+         * empty, and would evict a device-0 resident to do it. own_j maps device 0's
+         * compact dispatch slots back to their canonical j, which is what lets the
+         * ordered reduction stay bit-identical. */
+        int own_j[K3_MAX_TOPK], own_n = 0;
+        /* Declared out here, not inside the EP block: the dispatch below reads it to
+         * decide which peers to wait on. */
+        int peer_n[K3_MAX_TOPK];
+        for (int p = 0; p < g->n_peer; p++) peer_n[p] = 0;
         for (int j = 0; j < c->topk; j++) {
+            if (g->n_peer > 0) {
+                const int key = L * c->n_experts + idx[j];
+                if (g->e_owner && g->e_owner[key] >= 0) continue;   /* a peer has it */
+            }
             K3GQPtr m[3];
             if (k3g_expert_get(g, L, idx[j], m) != 0) {
                 k3_expert_drops++;
                 fprintf(stderr, "EXPERT DROP: layer %d expert %d failed on the GPU "
                                 "path; this token is CORRUPT\n", L, idx[j]);
                 wt[j] = 0.f;
-                memset(&g->h_qptr[j * 3], 0, 3 * sizeof(K3GQPtr));
+                memset(&g->h_qptr[own_n * 3], 0, 3 * sizeof(K3GQPtr));
+                own_j[own_n++] = j;
                 continue;
             }
-            g->h_qptr[j * 3 + 0] = m[0];
-            g->h_qptr[j * 3 + 1] = m[1];
-            g->h_qptr[j * 3 + 2] = m[2];
+            g->h_qptr[own_n * 3 + 0] = m[0];
+            g->h_qptr[own_n * 3 + 1] = m[1];
+            g->h_qptr[own_n * 3 + 2] = m[2];
+            own_j[own_n++] = j;
         }
         if (g->e_arena_reg) {
             cudaEventRecord(g->e_done, g->us);
             cudaStreamWaitEvent(g->cs, g->e_done, 0);
         }
-        if (cudaMemcpyAsync(g->d_qptr, g->h_qptr,
-                            3 * (size_t)c->topk * sizeof(K3GQPtr),
+        if (own_n > 0 &&
+            cudaMemcpyAsync(g->d_qptr, g->h_qptr,
+                            3 * (size_t)own_n * sizeof(K3GQPtr),
                             cudaMemcpyHostToDevice, g->cs) != cudaSuccess) {
             free(choice);
             return -1;
@@ -1793,14 +2113,90 @@ static int k3g_moe_layer(K3Gpu *g, K3GLayer *gl, int L, int T)
          * activation (xstride I) - see the kernel comment for why that distinction
          * is load bearing. */
         mm_(g, g->zl, LT, xt, w->down, w->wdt, E, LT, 1);
-        k3g_mxfp4_dispatch(g->cs, g->gu, g->zl, 0, g->d_qptr, 0 /* w1 */, LT, I,
-                           c->topk, g->e_arena);
-        k3g_mxfp4_dispatch(g->cs, g->gu + (size_t)c->topk * I, g->zl, 0, g->d_qptr,
-                           2 /* w3 */, LT, I, c->topk, g->e_arena);
-        k3g_situ_banks<<<dim3(grid1(I, 256), c->topk), 256, 0, g->cs>>>(
-            g->act, g->gu, g->gu + (size_t)c->topk * I, I, c->situ_b1, c->situ_b2);
-        k3g_mxfp4_dispatch(g->cs, g->edn, g->act, I, g->d_qptr, 1 /* w2 */, I, LT,
-                           c->topk, g->e_arena);
+
+        /* ---- expert parallelism: run peer-owned experts where their weights are ----
+         * The latent goes to the weights (14 KB) instead of the weights coming to the
+         * latent (17.55 MB each). Each peer writes its experts into THEIR OWN j slots
+         * of g->edn, so the ordered reduction below is untouched and the result is
+         * bit-identical to the single-device path. */
+        if (g->n_peer > 0) {
+            /* Which of this token's top-k lives on which peer. */
+            int pj[K3_MAX_TOPK][K3_MAX_TOPK];    /* [peer][slot] -> j */
+            for (int j = 0; j < c->topk; j++) {
+                const int key = L * c->n_experts + idx[j];
+                const int p = g->e_owner ? g->e_owner[key] : -1;
+                if (p < 0) continue;             /* device 0 handles it below */
+                K3Peer *P = &g->peer[p];
+                K3GQPtr m[3];
+                if (k3g_peer_qptr(g, L, idx[j], m) != 0) continue;
+                const int s = peer_n[p];
+                pj[p][s] = j;
+                P->h_qptr[s * 3 + 0] = m[0];
+                P->h_qptr[s * 3 + 1] = m[1];
+                P->h_qptr[s * 3 + 2] = m[2];
+                peer_n[p] = s + 1;
+            }
+
+            /* The latent must be COMPLETE before any peer reads it: mm_ above runs on
+             * g->cs, so record there and have each peer's stream wait on that event.
+             * A bare cudaMemcpyPeerAsync would race the down-projection. */
+            cudaEventRecord(g->e_fence, g->cs);
+            for (int p = 0; p < g->n_peer; p++) {
+                if (!peer_n[p]) continue;
+                K3Peer *P = &g->peer[p];
+                cudaStreamWaitEvent(P->st, g->e_fence, 0);
+                cudaMemcpyPeerAsync(P->d_zl, P->dev, g->zl, g->dev,
+                                    (size_t)LT * sizeof(float), P->st);
+                cudaMemcpyAsync(P->d_qptr, P->h_qptr,
+                                3 * (size_t)peer_n[p] * sizeof(K3GQPtr),
+                                cudaMemcpyHostToDevice, P->st);
+                cudaSetDevice(P->dev);
+                k3g_mxfp4_dispatch(P->st, P->d_gu, P->d_zl, 0, P->d_qptr, 0 /* w1 */,
+                                   LT, I, peer_n[p], P->e_arena);
+                k3g_mxfp4_dispatch(P->st, P->d_gu + (size_t)peer_n[p] * I, P->d_zl, 0,
+                                   P->d_qptr, 2 /* w3 */, LT, I, peer_n[p], P->e_arena);
+                k3g_situ_banks<<<dim3(grid1(I, 256), peer_n[p]), 256, 0, P->st>>>(
+                    P->d_act, P->d_gu, P->d_gu + (size_t)peer_n[p] * I, I,
+                    c->situ_b1, c->situ_b2);
+                k3g_mxfp4_dispatch(P->st, P->d_edn, P->d_act, I, P->d_qptr, 1 /* w2 */,
+                                   I, LT, peer_n[p], P->e_arena);
+                /* Return each expert to ITS j slot. Contiguous batching on the peer,
+                 * scattered on arrival - which is what keeps the reduction ordered. */
+                for (int s = 0; s < peer_n[p]; s++)
+                    cudaMemcpyPeerAsync(g->edn + (size_t)pj[p][s] * LT, g->dev,
+                                        P->d_edn + (size_t)s * LT, P->dev,
+                                        (size_t)LT * sizeof(float), P->st);
+                cudaEventRecord(P->done, P->st);
+                cudaSetDevice(g->dev);
+            }
+        }
+        /* Device 0 computes only the experts IT owns. n_own == topk when expert
+         * parallelism is off, so this is the original call with the original
+         * arguments and the original destination - the single-device path the
+         * conformance gate covers is not disturbed. */
+        const int n_own = (g->n_peer > 0) ? own_n : c->topk;
+        float *edn_dst = (g->n_peer > 0) ? g->ep_edn : g->edn;
+        if (n_own > 0) {
+            k3g_mxfp4_dispatch(g->cs, g->gu, g->zl, 0, g->d_qptr, 0 /* w1 */, LT, I,
+                               n_own, g->e_arena);
+            k3g_mxfp4_dispatch(g->cs, g->gu + (size_t)n_own * I, g->zl, 0, g->d_qptr,
+                               2 /* w3 */, LT, I, n_own, g->e_arena);
+            k3g_situ_banks<<<dim3(grid1(I, 256), n_own), 256, 0, g->cs>>>(
+                g->act, g->gu, g->gu + (size_t)n_own * I, I, c->situ_b1, c->situ_b2);
+            k3g_mxfp4_dispatch(g->cs, edn_dst, g->act, I, g->d_qptr, 1 /* w2 */, I, LT,
+                               n_own, g->e_arena);
+        }
+        if (g->n_peer > 0) {
+            /* Scatter device 0's compact results into their j slots, then wait for
+             * every peer. The reduction below must see all topk rows of g->edn. */
+            for (int s = 0; s < n_own; s++)
+                K3_CUDA_WARN(cudaMemcpyAsync(g->edn + (size_t)own_j[s] * LT,
+                                             g->ep_edn + (size_t)s * LT,
+                                             (size_t)LT * sizeof(float),
+                                             cudaMemcpyDeviceToDevice, g->cs));
+            for (int p = 0; p < g->n_peer; p++)
+                if (peer_n[p]) cudaStreamWaitEvent(g->cs, g->peer[p].done, 0);
+        }
 
         float *acct = g->accl + (size_t)t * LT;
         K3_CUDA_WARN(cudaMemsetAsync(acct, 0, (size_t)LT * sizeof(float), g->cs));

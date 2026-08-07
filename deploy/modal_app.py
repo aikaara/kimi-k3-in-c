@@ -127,8 +127,17 @@ def serve():
     if os.environ.get("K3_VISION"):
         cmd += ["--vision"]
     env = dict(os.environ)
-    env.setdefault("K3_GPU_EXPERT_PROFILE", "/opt/k3/kimi-k3-expert-profile.txt")
-    env.setdefault("K3_GPU_PROFILE_PRELOAD", "1")
+    # The expert profile is OFF by default, on this repository's own evidence.
+    # docs/PERFORMANCE.md measured K3's router as quantile-balanced with "no hot
+    # subset to exploit" and LRU retention flat at 36.2% from 8 GB to 64 GB, so
+    # pinning a hot tier cannot help - and it actively hurt: it locked 9236 of 9316
+    # device slots to a set the live routing did not fire, leaving 80 rotating slots
+    # against 1472 fires per token. Measured 4.3 s/token, ~3.6 s of it miss traffic.
+    # Set K3_GPU_EXPERT_PROFILE explicitly to re-enable it with a trace you trust.
+    #
+    # Register the host expert cache so misses upload zero-copy instead of bouncing
+    # through a pinned staging buffer (a 17.55 MB memcpy plus a sync per miss).
+    env.setdefault("K3_GPU_HOST_REGISTER_GB", "256")
     env.setdefault("OMP_NUM_THREADS", "64")
     env.setdefault("OMP_PROC_BIND", "close")
     env.setdefault("OMP_PLACES", "cores")

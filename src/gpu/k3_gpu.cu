@@ -1316,11 +1316,27 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
                 if (!bad) snprintf(err, errsz, "GPU expert profile is empty");
                 return -1;
             }
-            /* One full token's working set plus churn margin cannot be captured by
-             * hot entries. It guarantees exact fallback even if every route is new. */
-            g->e_hot_slots = nslot - min_slots;
+            /* The transient reserve must hold ONE FULL TOKEN's working set, and
+             * min_slots is one LAYER's: a token fires topk experts in EVERY MoE
+             * layer - 16 x 92 = 1472 on the released model, not 4*topk+16 = 80.
+             * Under-reserving by 18x left 80 rotating slots against 1472 fires per
+             * token, so the LRU thrashed and nearly every fire missed. MEASURED
+             * consequence on a B300: 4.3 s/token, of which ~3.6 s was miss traffic
+             * (1472 misses x ~2.5 ms bounce). Reserve the real figure plus a
+             * quarter for churn. */
+            int n_moe = 0;
+            for (int Lx = 0; Lx < c->n_layers; Lx++)
+                if (!k3_is_dense(c, Lx)) n_moe++;
+            const int token_ws = c->topk * (n_moe > 0 ? n_moe : 1);
+            int reserve = token_ws + token_ws / 4;
+            if (reserve < min_slots) reserve = min_slots;
+            g->e_hot_slots = nslot - reserve;
             if (g->e_hot_slots > nrank) g->e_hot_slots = nrank;
             if (g->e_hot_slots < 0) g->e_hot_slots = 0;
+            if (g->e_hot_slots > 0 && nslot - g->e_hot_slots < token_ws)
+                fprintf(stderr, "k3_gpu: WARNING transient pool %d < one token's "
+                                "working set %d; the LRU will thrash\n",
+                        nslot - g->e_hot_slots, token_ws);
             fprintf(stderr, "k3_gpu: profile %s protects %d hot experts; %d slots "
                     "remain transient for cold/unseen routes\n", profile,
                     g->e_hot_slots, nslot - g->e_hot_slots);

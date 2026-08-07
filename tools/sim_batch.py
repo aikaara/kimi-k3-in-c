@@ -52,26 +52,45 @@ def positions(route_dir, topk=16):
     pairs = [(raw[i], raw[i + 1]) for i in range(0, len(raw), 2)]
     man = json.load(open(os.path.join(route_dir, "trace_manifest.json")))
 
-    out, o = [], 0
-    for p in man["prompts"]:
-        np_, gen = p["prompt_ids"], p["gen"]
-        pos = [set() for _ in range(np_ + gen)]
+    # SELF-DESCRIBING PARSE, because prompt_ids + gen does not predict the position
+    # count: prompt 0 emitted 41,216 draws = 28 positions where 13 + 16 = 29. Rather
+    # than guess which end is short and mis-assign every later block, recover the
+    # structure from the stream. Within one forward pass each layer contributes
+    # T * topk consecutive entries carrying that layer id, so run lengths give T, and
+    # 92 consecutive runs make one pass. A pass with T > 1 is a prefill chunk and
+    # therefore starts a new prompt.
+    runs, i = [], 0
+    while i < len(pairs):
+        l = pairs[i][0]
+        j = i
+        while j < len(pairs) and pairs[j][0] == l:
+            j += 1
+        runs.append((l, i, j))
+        i = j
 
-        # prefill: one chunk, layer-major over np_ positions
-        for l in range(N_MOE):
-            for t in range(np_):
-                base = o + (l * np_ + t) * topk
-                pos[t].update(pairs[base:base + topk])
-        o += N_MOE * np_ * topk
-
-        # decode: T=1, so each step is a contiguous 92*topk block
-        for gstep in range(gen):
-            blk = pairs[o:o + N_MOE * topk]
-            pos[np_ + gstep].update(blk)
-            o += N_MOE * topk
-
-        out.append(pos)
-    return out, len(pairs), o
+    out, cur, consumed = [], None, 0
+    for b in range(0, len(runs), N_MOE):
+        blk = runs[b:b + N_MOE]
+        if len(blk) < N_MOE:
+            break
+        lens = {e - s for _, s, e in blk}
+        if len(lens) != 1:
+            raise SystemExit(f"pass {b//N_MOE}: ragged run lengths {sorted(lens)}")
+        T = lens.pop() // topk
+        pos = [set() for _ in range(T)]
+        for _, s, _e in blk:
+            for t in range(T):
+                pos[t].update(pairs[s + t * topk: s + (t + 1) * topk])
+        consumed += T * N_MOE * topk
+        if T > 1 or cur is None:        # a prefill chunk opens a prompt
+            if cur is not None:
+                out.append(cur)
+            cur = pos
+        else:
+            cur.extend(pos)
+    if cur is not None:
+        out.append(cur)
+    return out, len(pairs), consumed
 
 
 def report(label, unions, B, resident):
@@ -98,15 +117,15 @@ def main():
     prompts, npairs, consumed = positions(a.route_dir)
     total_pos = sum(len(p) for p in prompts)
     print(f"{npairs} routed draws, {total_pos} positions, {len(prompts)} prompts")
-    exp = total_pos * N_MOE * 16
-    ok = (exp == npairs == consumed)
-    print(f"expected {exp} draws, consumed {consumed} "
-          f"({'OK' if ok else 'MISMATCH - layout assumption is wrong, numbers below are void'})")
+    ok = (npairs == consumed)
+    print(f"consumed {consumed} of {npairs} draws "
+          f"({'OK' if ok else 'MISMATCH - trailing data unparsed, numbers below are void'})")
     # A position that did not receive exactly 92 distinct layers means the layer-major
     # unpacking slipped; catching it here beats publishing a plausible wrong union.
     bad = sum(1 for p in prompts for s in p if len(set(l for l, _ in s)) != N_MOE)
     print(f"positions with != {N_MOE} distinct layers: {bad} "
-          f"({'OK' if bad == 0 else 'LAYOUT BUG'})\n")
+          f"({'OK' if bad == 0 else 'LAYOUT BUG'})")
+    print("positions per prompt: " + ", ".join(str(len(p)) for p in prompts) + "\n")
     if not ok or bad:
         return 1
 

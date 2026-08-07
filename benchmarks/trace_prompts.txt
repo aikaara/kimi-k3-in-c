@@ -1,0 +1,12 @@
+Write a Python function that merges two sorted linked lists in place.
+La photosynthèse transforme la lumière du soleil en énergie chimique. Expliquez le rôle de la chlorophylle.
+Prove that the square root of 2 is irrational.
+彼女は毎朝six時に起きて、近くの公園を走っています。この習慣について書いてください。
+A patient presents with sudden onset chest pain radiating to the left arm, diaphoresis, and dyspnea. Discuss the differential diagnosis.
+The defendant argues that the contract is void for lack of consideration. Analyse this claim under English common law.
+Расскажи о падении Западной Римской империи и его причинах.
+Debug this: segmentation fault at line 47 when freeing a pointer that was already freed in the error path.
+Write the opening stanza of a sonnet about a lighthouse in winter.
+Given a 3x3 matrix with eigenvalues 2, 2, and 5, determine whether it is diagonalizable.
+كيف يمكن تحسين كفاءة استهلاك الطاقة في المباني السكنية؟
+Compare the monetary policy responses of the Federal Reserve and the ECB to the 2008 financial crisis.

@@ -1,0 +1,43 @@
+# measured on a Modal B300 container's HOST, benchmarks/host_probe.c
+# Decides the ceiling on expert-stationary decode: DRAM read bandwidth
+# and whether the CPU has AMX.
+
+=== nvidia-smi ===
+GPU 0: NVIDIA B300 SXM6 AC (UUID: GPU-2ca50978-9a2e-6602-0598-4863e6c2b072)
+
+=== lscpu ===
+Model name:          unknown
+Thread(s) per core:  1
+Core(s) per socket:  80
+Socket(s):           1
+Flags:               fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm pni pclmulqdq monitor ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_
+
+=== numactl ===
+available: 0 nodes ()
+No distance information available.
+
+=== dmidecode memory (speed/channels) ===
+
+=== meminfo ===
+MemTotal:       1584151564 kB
+
+=== host_probe ===
+=== CPU ===
+  unknown
+  flags:  amx_bf16=no  amx_tile=no  amx_int8=no  avx512_bf16=no  avx512f=YES  avx512_vnni=YES  avx2=YES  avx_vnni=no
+  omp_max_threads: 64
+
+=== DRAM (64 GB footprint, read-only) ===
+  sequential read :   333.9 GB/s
+  expert-strided  :   435.9 GB/s   (17.55 MB blocks, shuffled)
+
+=== k3_matmul_mxfp4 @ routed-expert shape (1536x7168) ===
+  1 thread :    0.355 ms/matvec    15.5 GB/s    62.1 GFLOP/s
+  64 threads:    11385 matvec/s     250.7 GFLOP/s
+
+  => 3795 experts/s  =>  2.58 tok/s CPU-compute ceiling (16 experts x 92 layers per token)
+
+(sink 3472328296224522240)
+
+libgomp: Error reading core/socket topology
+

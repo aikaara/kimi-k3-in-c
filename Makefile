@@ -54,6 +54,12 @@ ENGINE_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(ENGINE_SRC))
 CLI_SRC    := src/cli/k3_run.c
 CLI_BIN    := $(BIN)/k3
 
+# Expert-routing trace capture across many prompts in ONE boot. Separate from the CLI
+# because it drives the engine directly (reset between prompts, trace offsets recorded)
+# rather than generating text; see tools/trace_prompts.c.
+TRACE_SRC  := tools/trace_prompts.c
+TRACE_BIN  := $(BIN)/k3-trace
+
 # The serving layer (HTTP + Anthropic/OpenAI APIs), the XTML chat template and the
 # MoonViT-V2 vision tower. Compiled into the k3-serve binary and their own tests.
 CHAT_SRC   := src/chat/k3_chat.c
@@ -94,6 +100,11 @@ $(BUILD)/%.o: %.c
 $(CLI_BIN): $(CLI_SRC) $(ENGINE_OBJ) | $(BIN)
 	$(CC) $(CFLAGS) $(INCLUDES) $(CLI_SRC) $(ENGINE_OBJ) -o $@ $(LDFLAGS)
 
+## trace: bin/k3-trace, expert-routing capture over a prompt set
+trace: $(TRACE_BIN)
+$(TRACE_BIN): $(TRACE_SRC) $(ENGINE_OBJ) | $(BIN)
+	$(CC) $(CFLAGS) $(INCLUDES) $(TRACE_SRC) $(ENGINE_OBJ) -o $@ $(LDFLAGS)
+
 ## serve: the HTTP server (Anthropic /v1/messages + OpenAI /v1/responses)
 serve: $(SERVE_BIN)
 $(SERVE_BIN): $(SERVER_OBJ) $(CHAT_OBJ) $(VIT_OBJ) $(ENGINE_OBJ) | $(BIN)
@@ -126,6 +137,8 @@ gpu-b300:
 _gpu_link: $(ENGINE_OBJ) $(SERVER_OBJ) $(CHAT_OBJ) $(VIT_OBJ) | $(BIN)
 	$(CC) $(CFLAGS) $(INCLUDES) $(CLI_SRC) $(ENGINE_OBJ) $(ENGINE_EXTRA) \
 	    -o $(CLI_BIN) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(INCLUDES) $(TRACE_SRC) $(ENGINE_OBJ) $(ENGINE_EXTRA) \
+	    -o $(TRACE_BIN) $(LDFLAGS)
 	$(CC) $(CFLAGS) $(INCLUDES) $(SERVER_OBJ) $(CHAT_OBJ) $(VIT_OBJ) $(ENGINE_OBJ) \
 	    $(ENGINE_EXTRA) -o $(SERVE_BIN) $(LDFLAGS) -lpthread
 

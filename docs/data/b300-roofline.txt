@@ -19,3 +19,65 @@
 # the scalar-ceiling table in docs/B300-KERNELS.md. Past N~3, CUDA-core scalar code
 # cannot be memory-bound at any quality of implementation.
 #
+# NOTE: re-measured. This run reports 6.914 TB/s where an earlier one gave 7.068;
+#       run-to-run spread on the same device, both ~90% of the 7.67 TB/s spec.
+
+# measured on Modal B300 (sm_103), benchmarks/b300_roofline.cu
+device 0: NVIDIA B300 SXM6 AC (sm_103), 148 SMs, 287.4 GB HBM (286.8 free), L2 133 MB
+bus 7680-bit, spec BW 7.67 TB/s
+
+=== Q1: sequential read roofline ===
+    592 blocks (4/SM):    7.11 ms   4.835 TB/s
+   1184 blocks (8/SM):    4.97 ms   6.911 TB/s
+   2368 blocks (16/SM):    4.98 ms   6.904 TB/s
+   4736 blocks (32/SM):    4.97 ms   6.914 TB/s
+  ROOFLINE = 6.914 TB/s  (90% of spec)
+
+=== Q2/Q3: MXFP4 expert matvec, batch amortisation ===
+    one expert w1 = [3072][3584] MXFP4; weight bytes/call = 5.85 MB
+    64 expert copies resident (0.4 GB) to defeat L2 reuse
+
+    N     ms/call    eff TB/s    %roofline   MB/token  stream  
+    1     0.047      0.125       1.8         5.849     default 
+    1     0.058      0.101       1.5         5.849     ldcs    
+    4     0.160      0.037       0.5         1.462     default 
+    4     0.160      0.037       0.5         1.462     ldcs    
+    10    0.390      0.015       0.2         0.585     default 
+    10    0.390      0.015       0.2         0.585     ldcs    
+    20    0.838      0.007       0.1         0.292     default 
+    20    0.836      0.007       0.1         0.292     ldcs    
+    32    1.328      0.004       0.1         0.183     default 
+    32    1.327      0.004       0.1         0.183     ldcs    
+    70    2.906      0.002       0.0         0.084     default 
+    70    2.910      0.002       0.0         0.084     ldcs    
+
+    ms/call MUST stay ~flat as N grows: the weight bytes do not
+    change, so rising cost means the kernel is measuring something
+    other than the weight stream.
+
+=== Q2b: v2 kernel (warp-per-row, SMEM activations, 16 experts) ===
+    N     decode    ms/call    eff TB/s    %roofline   MB/token 
+    1     LUT       0.089      1.049       15.2        93.585   
+    1     bitmath   0.153      0.611       8.8         93.585   
+    4     LUT       0.205      0.456       6.6         23.396   
+    4     bitmath   0.259      0.362       5.2         23.396   
+    10    LUT       0.409      0.229       3.3         9.359    
+    10    bitmath   0.445      0.210       3.0         9.359    
+      -> a 10-user tick reads ~264.4 GB of experts;
+         at this rate that is 1257.8 ms = 8 tok/s
+    16    LUT       1.113      0.084       1.2         5.849    
+    16    bitmath   0.597      0.157       2.3         5.849    
+
+=== Q2c: bf16 tensor-core MMA (mma.sync.m16n8k16) ===
+    N     ms/call    eff TB/s    %roofline   MB/token 
+    1     0.135      0.695       10.0        93.585   
+    4     0.166      0.564       8.2         23.396   
+    10    0.210      0.446       6.4         9.359    
+      -> 264.4 GB tick = 593.1 ms = 17 tok/s
+    16    0.210      0.446       6.4         5.849    
+
+=== Q4: kernel launch overhead for a 93-layer tick ===
+    1023 launches: stream 3.961 ms, graph replay 0.635 ms (6.2x)
+    against a 33.05 ms tick budget: 12.0% stream, 1.9% graph
+
+done.

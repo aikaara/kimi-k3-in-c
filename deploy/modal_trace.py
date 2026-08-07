@@ -56,8 +56,8 @@ MODEL_DIR, TRUNK_DIR, TRACE_DIR = "/model", "/trunk", "/traces"
     memory=1_048_576,
     ephemeral_disk=1_900_000,
 )
-def trace(gen: int = 16, cache_gb: float = 900.0, vram_gb: float = 250.0,
-          max_positions: int = 2048) -> str:
+def trace(gen: int = 16, cache_gb: float = 900.0, vram_gb: float = 280.0,
+          max_positions: int = 4096) -> str:
     import shutil, time
     subprocess.run(["nvidia-smi", "-L"])
 

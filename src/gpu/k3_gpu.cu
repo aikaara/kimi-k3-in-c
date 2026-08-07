@@ -1198,13 +1198,24 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
         size_t want_pos = g->max_pos > 0 ? (size_t)g->max_pos
                                          : ((size_t)1 << 20); /* aim: the ceiling */
         size_t kv_bytes = want_pos * kv_per_pos;
+        int clamped = 0;
         if (kv_bytes > remain / 2) {
             kv_bytes = remain / 2;
             want_pos = kv_per_pos ? kv_bytes / kv_per_pos : 0;
+            clamped = 1;
         }
-        if (want_pos < 4096) {
-            snprintf(err, errsz, "VRAM budget leaves room for only %zu KV positions; "
-                     "raise --vram-gb", want_pos);
+        /* The floor catches a VRAM budget too small to reach a usable context. It must
+         * NOT fire when the caller deliberately asked for a short sequence: a trace
+         * capture wants 2048 positions and nothing more, and aborting there sent the
+         * operator chasing --vram-gb, which could not have helped. Only a budget that
+         * CLAMPED the request below the floor is a real failure. */
+        if (want_pos < 4096 && clamped) {
+            snprintf(err, errsz, "VRAM budget leaves room for only %zu KV positions "
+                     "(asked %d); raise --vram-gb", want_pos, g->max_pos);
+            return -1;
+        }
+        if (want_pos == 0) {
+            snprintf(err, errsz, "VRAM budget leaves no room for KV; raise --vram-gb");
             return -1;
         }
         g->kv_cap = (int)want_pos;

@@ -60,25 +60,22 @@ MODEL_DIR, TRUNK_DIR = "/model", "/trunk"
 def run(prompt: str = "The capital of France is", gen: int = 8,
         vram_gb: float = 250.0, cache_gb: float = 600.0, trunk_gb: float = 120.0,
         max_positions: int = 4096) -> int:
-    import shutil, time
+    import time
     subprocess.run(["nvidia-smi", "-L"])
 
-    # Only the packed trunk is localised: boot needs those 113 GB at known offsets,
-    # and copying the full 1.56 TB cost 41 minutes on an earlier run. The experts are
-    # read once by placement, straight from the volume.
+    # NO LOCALISATION. Copying the packed trunk to ephemeral disk took 108 s and the
+    # engine then spent another 169 s reading it back - 113.5 GB moved twice, both
+    # times serially, on a volume the storage probe clocks at 75.8 GB/s with parallel
+    # O_DIRECT. The trunk streamer now preloads its pinned prefix in 16 MB chunks
+    # across 128 threads, so reading straight from the volume is both simpler and
+    # roughly two orders of magnitude faster than the copy it replaces.
     trunk_dir = TRUNK_DIR
-    if shutil.disk_usage("/tmp").free / 1e9 > 130:
-        t0 = time.time()
-        os.makedirs("/tmp/trunk", exist_ok=True)
-        if subprocess.run(
-                f"ls {TRUNK_DIR} | xargs -P 32 -I{{}} cp {TRUNK_DIR}/{{}} /tmp/trunk/",
-                shell=True).returncode == 0:
-            trunk_dir = "/tmp/trunk"
-            print(f"localised trunk in {time.time()-t0:.0f}s", flush=True)
 
     env = dict(os.environ,
                K3_GPU_DEVICES=str(NDEV),
                K3_GPU_HOST_REGISTER_GB="256",
+               K3_GPU_PLACE_THREADS="256",
+               K3_TRUNK_LOAD_THREADS="128",
                OMP_NUM_THREADS="64")
     cmd = ["./bin/k3", MODEL_DIR,
            "--trunk", trunk_dir, "--tok", MODEL_DIR,

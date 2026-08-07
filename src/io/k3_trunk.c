@@ -244,6 +244,81 @@ int k3_trunk_open(K3Trunk *tr, const char *dir, const K3Cfg *c, int64_t budget_b
     for (int i = 0; i < RING; i++) tr->layer_of[i] = -1;
     tr->widen_bytes = (int64_t)widen;
 
+    /* ---- fill the pinned prefix NOW, in parallel ----
+     * Without this the pinned layers load lazily, one serial pread of ~1.17 GB per
+     * layer inside the first bind: 108.81 GB took 169 s on a disk the storage probe
+     * clocks at 130 GB/s (docs/data/b300-storage-probe.txt).
+     *
+     * TWO things make it slow, and both are in that probe. One reader is one reader:
+     * a single stream measures 2.85-3.65 GB/s where 64+ concurrent O_DIRECT readers
+     * reach 53-85 GB/s. And BIG reads are not fast reads - the block sweep shows
+     * 17.55 MB at 62.6 GB/s against 64 MB at 0.64 and 256 MB at 0.73, so issuing a
+     * whole 1.17 GB layer as one pread lands in the worst case twice over. Chunking to
+     * 16 MB and spreading the chunks across threads fixes both at once.
+     *
+     * Chunks are aligned because O_DIRECT requires it: the trunk is packed on
+     * K3_TRUNK_ALIGN boundaries and k3_alloc_direct returns aligned memory, so a
+     * 16 MB stride keeps every offset, length and destination legal. */
+    if (npin > 0) {
+        const char *nt_s = getenv("K3_TRUNK_LOAD_THREADS");
+        int nthreads = nt_s ? atoi(nt_s) : 128;
+        if (nthreads < 1) nthreads = 1;
+        const int64_t CHUNK = 16 << 20;
+
+        int64_t nchunk = 0;
+        for (int i = 0; i < npin; i++)
+            nchunk += (tr->lay[i].nbytes + CHUNK - 1) / CHUNK;
+
+        typedef struct { int L; int64_t off, len; } Piece;
+        Piece *pc = (Piece *)malloc((size_t)nchunk * sizeof *pc);
+        if (pc) {
+            int64_t k = 0;
+            for (int i = 0; i < npin; i++)
+                for (int64_t o = 0; o < tr->lay[i].nbytes; o += CHUNK) {
+                    pc[k].L = i; pc[k].off = o;
+                    pc[k].len = tr->lay[i].nbytes - o < CHUNK
+                              ? tr->lay[i].nbytes - o : CHUNK;
+                    k++;
+                }
+            const double t0 = now_s();
+            int64_t bad = 0;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 2) reduction(+ : bad)
+#endif
+            for (int64_t j = 0; j < nchunk; j++) {
+                const K3TrunkLayer *lay = &tr->lay[pc[j].L];
+                unsigned char *dst = tr->pin[pc[j].L] + pc[j].off;
+                int64_t got = 0;
+                while (got < pc[j].len) {
+                    /* pread carries its own offset, so one fd is safe across threads. */
+                    ssize_t r = pread(tr->fd, dst + got, (size_t)(pc[j].len - got),
+                                      (off_t)(lay->file_off + pc[j].off + got));
+                    if (r <= 0) { bad++; break; }
+                    got += r;
+                }
+            }
+            const double dt = now_s() - t0;
+            double gb = 0.0;
+            for (int i = 0; i < npin; i++) gb += (double)tr->lay[i].nbytes;
+            gb /= 1e9;
+            printf("trunk preload: %.1f GB in %.1f s (%.1f GB/s, %d threads, "
+                   "%lld MB chunks)%s\n", gb, dt, dt > 0 ? gb / dt : 0.0, nthreads,
+                   (long long)(CHUNK >> 20),
+                   bad ? "  WARNING: short reads, layers will reload lazily" : "");
+            if (!bad) {
+                tr->bytes_read += (uint64_t)(gb * 1e9);
+                tr->load_seconds += dt;
+                /* k3_trunk_bind treats slot_of[L] < 0 as "pinned but not yet read"
+                 * and would re-load each layer serially on first touch. Marking them
+                 * resident is what actually banks the preload; without it this pass
+                 * would be pure extra work. Only on a clean read - a short read must
+                 * leave the lazy path to retry rather than expose a torn buffer. */
+                for (int i = 0; i < npin; i++) tr->slot_of[i] = i;
+            }
+            free(pc);
+        }
+    }
+
     printf("trunk stream: %.2f GB packed, %d/%d layers PINNED (%.2f GB), "
            "ring %d x %.2f GB\n",
            (double)total / 1e9, npin, tr->n_layers,

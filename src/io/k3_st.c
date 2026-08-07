@@ -233,7 +233,12 @@ static int scan_shard(K3St *s, Build *b, int shard, const char *path)
         fprintf(stderr, "k3_st: %s header is not a JSON object\n", path); goto bad;
     }
 
-    static char name[512];
+    /* NOT static. A function-level static is shared by every thread, so a parallel
+     * scan had one thread parse "...w1.weight_packed" into it while another overwrote
+     * it with "...w1.weight_scale" - the first then pushed its tensor under the
+     * second's name. It surfaced as a duplicate-name abort with a byte count that
+     * belonged to the other tensor. 512 bytes of stack is not worth a data race. */
+    char name[512];
     int first = 1, ntensor = 0;
     int64_t maxend = 0;
     for (;;) {
@@ -400,6 +405,24 @@ int k3_st_open(K3St *s, const char *dir)
      * ORDER so tensor indices stay identical to the serial version. Anything that
      * depended on discovery order still sees exactly what it saw before. */
     Build b; memset(&b, 0, sizeof b);
+
+    /* SERIAL BY DEFAULT. The parallel merge below associates some tensors with the
+     * wrong name - two entries in one shard resolve to the same string, and the byte
+     * count proves it (5,505,024 is weight_packed's size carried by a name ending
+     * weight_scale). The scan itself is fine; the rebasing is not, and I have not found
+     * it yet. A wrong index is far worse than a slow one: it would silently read the
+     * wrong weights. Opt in with K3_ST_SCAN_THREADS>1 to keep debugging it. */
+    {
+        const char *nt0 = getenv("K3_ST_SCAN_THREADS");
+        if (!nt0 || atoi(nt0) <= 1) {
+            for (int i = 0; i < nf; i++) {
+                if (scan_shard(s, &b, i, files[i]) < 0) {
+                    free(b.t); free(b.noff); k3_st_close(s); return -1;
+                }
+            }
+            goto scanned;
+        }
+    }
     {
         typedef struct { K3St st; Build b; int rc; } ShardScan;
         ShardScan *ss = (ShardScan *)calloc((size_t)nf, sizeof *ss);
@@ -426,7 +449,6 @@ int k3_st_open(K3St *s, const char *dir)
         for (int i = 0; i < nf; i++)
             ss[i].rc = scan_shard(&ss[i].st, &ss[i].b, i, files[i]);
 
-        fprintf(stderr, "st: scans done\n");
         int bad = -1;
         for (int i = 0; i < nf; i++) if (ss[i].rc < 0) { bad = i; break; }
         if (bad >= 0) {
@@ -450,7 +472,6 @@ int k3_st_open(K3St *s, const char *dir)
             free(ss); free(b.t); free(b.noff);
             k3_st_close(s); return -1;
         }
-        fprintf(stderr, "st: tot=%zu pool=%zu allocated\n", tot, pool);
         b.cap = tot; s->strcap = pool ? pool : 1;
         /* BLOCK COPY, not per-name.
          * Each shard's pool is already a packed run of exactly strlen_ bytes with the
@@ -490,9 +511,9 @@ int k3_st_open(K3St *s, const char *dir)
             free(ss[i].b.t); free(ss[i].b.noff); free(ss[i].st.strpool);
         }
         free(ss);
-        fprintf(stderr, "st: merged n=%zu strlen=%zu\n", b.n, s->strlen_);
     }
 
+scanned:
     /* Resolve names now that the pool has stopped moving. Storing char* during the scan
      * would leave every earlier pointer dangling after a realloc. */
     s->t  = b.t;

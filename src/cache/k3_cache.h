@@ -89,6 +89,20 @@ typedef struct K3Cache {          /* tagged so k3_engine.h can forward-declare *
      * each, is 12 KB per token. */
     int32_t     *trace;
     int64_t      ntrace, captrace;
+
+    /* THE ROUTE TRACE, and why `trace` above is not enough on a GPU.
+     * On the CPU path every routed expert reaches cache_get, so `trace` IS the routing.
+     * On the GPU path it is not: cache_getmany warms the host cache without recording,
+     * and the traced get() fires only inside the DEVICE cache-miss path. `trace` is
+     * therefore the miss stream after a device-resident hot set - a useful measurement,
+     * but a different one, and reading it as routing understates draws by the device
+     * hit rate (measured 60-70% and climbing).
+     *
+     * k3_cache_note_route records the top-k at the point the ROUTER picks it, before
+     * any cache is consulted, so a GPU run yields both: what the model asked for, and
+     * what the device could not serve. */
+    int32_t     *rtrace;
+    int64_t      nrtrace, caprtrace;
 } K3Cache;
 
 /* budget_bytes is the arena size; it is rounded down to whole experts. Fails if that
@@ -113,5 +127,13 @@ int  k3_cache_dump_hist(const K3Cache *c, const char *path);
 /* Write the access trace as a flat binary file of int32 pairs (layer, expert) in
  * request order. tools/sim_cache.py replays it at any capacity. */
 int  k3_cache_dump_trace(const K3Cache *c, const char *path);
+
+/* Record one layer's routed top-k, as chosen by the router and before any cache is
+ * consulted. Cheap and unconditional: 8 bytes per expert, 12 KB per token. Callers on
+ * the CPU path need not use it - there, cache_get already sees every draw. */
+void k3_cache_note_route(K3Cache *c, int layer, const int *ids, int n);
+
+/* Same flat int32 (layer, expert) pair format as k3_cache_dump_trace. */
+int  k3_cache_dump_route(const K3Cache *c, const char *path);
 
 #endif /* K3_CACHE_H */

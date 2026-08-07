@@ -1,0 +1,37 @@
+# Kimi K3 expert-routing locality on one B300, 12 unrelated prompts
+# tools/trace_prompts.c + benchmarks/trace_prompts.txt; see tools/analyze_trace.py
+#
+# WHAT THIS IS: the MISS stream of a 163.6 GB device expert cache (LRU), not full
+# routing - cache_getmany warms the host cache without recording and the traced
+# get() fires only on a device miss. Every count here is therefore a LOWER bound
+# on routing. k3_cache_note_route was added afterwards to capture true routing.
+
+prompt      pos   hit%  new/pos  cumUnion      GB  %pool
+Python       29   59.6      547     15864   278.4  19.2%
+French       50   69.3      269     29296   514.1  35.5%
+Proof        27   62.5      244     35875   629.5  43.5%
+Japanese     49   70.1      168     44115   774.1  53.5%
+Medical      46   65.9      134     50256   881.9  61.0%
+Law          38   61.2      114     54577   957.7  66.2%
+Russian      40   66.2       77     57642  1011.5  69.9%
+Debug        38   61.4       87     60944  1069.4  73.9%
+Sonnet       31   62.5       50     62509  1096.9  75.8%
+LinAlg       43   66.3       43     64365  1129.4  78.1%
+Arabic       43   68.3       44     66268  1162.8  80.4%
+Econ         36   65.2       33     67469  1183.9  81.8%
+
+OVERALL 65.4% hit @163.6 GB LRU, 691840 draws over 470 positions
+union 67469 experts = 1184 GB = 81.8% of pool
+
+# Bigger cache, replayed offline on the miss stream (lower bound at every size).
+# NOTE: a 'hit' here avoids a DISK read, NOT a DRAM read - the expert must still
+# be read from host RAM to compute with it. Bytes/token below is the DISK term.
+ cache GB  recovers  total hit  GB/token  GB/s @300tps
+      300     16.1%      70.9%      7.51          2252
+      500     41.5%      79.7%      5.23          1570
+      800     61.9%      86.8%      3.41          1022
+     1100     71.3%      90.1%      2.56           769
+     1447     71.8%      90.2%      2.52           756
+
+cross-prompt Jaccard of miss sets: mean 21.6% min 14.5% max 28.8%  (biased LOW)
+popularity: top5%=16%, top10%=27%, top25%=52%, top50%=77%

@@ -1751,6 +1751,12 @@ static int k3g_moe_layer(K3Gpu *g, K3GLayer *gl, int L, int T)
          * stream must not read a slot mid-upload, so after the misses it waits the
          * e_done event. No synchronize anywhere: misses for this layer pipeline
          * back-to-back on the PCIe engine while the compute stream drains. */
+        /* Record what the ROUTER chose, before any cache sees it. The device cache
+         * absorbs 60-70% of these, and getmany does not record, so without this hook a
+         * GPU trace is the miss stream rather than the routing - and a residency study
+         * reading it as routing would understate draws by exactly the hit rate it is
+         * trying to measure. */
+        k3_cache_note_route(g->hcache, L, idx, c->topk);
         if (g->hcache->src.getmany)
             g->hcache->src.getmany(&g->hcache->src, L, idx, c->topk);
         if (g->e_arena_reg) {

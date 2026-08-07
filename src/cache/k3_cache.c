@@ -336,6 +336,7 @@ void k3_cache_free(K3Cache *c)
     free(c->arena); free(c->slot_of); free(c->key_of);
     free(c->used_at); free(c->pinned); free(c->ref); free(c->pad); free(c->hist);
     free(c->trace);
+    free(c->rtrace);
     memset(c, 0, sizeof *c);
 }
 
@@ -349,6 +350,33 @@ int k3_cache_dump_trace(const K3Cache *c, const char *path)
     printf("wrote %s: %lld requests (%.1f KB)\n",
            path, (long long)(c->ntrace / 2), (double)c->ntrace * 4 / 1024.0);
     return n == (size_t)c->ntrace ? 0 : -1;
+}
+
+void k3_cache_note_route(K3Cache *c, int layer, const int *ids, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (ids[i] < 0 || ids[i] >= c->n_experts) continue;
+        if (c->nrtrace + 2 > c->caprtrace) {
+            int64_t nc = c->caprtrace ? c->caprtrace * 2 : (1 << 16);
+            int32_t *nt = (int32_t *)realloc(c->rtrace, (size_t)nc * sizeof(int32_t));
+            if (!nt) return;                    /* drop the sample, never the run */
+            c->rtrace = nt; c->caprtrace = nc;
+        }
+        c->rtrace[c->nrtrace++] = layer;
+        c->rtrace[c->nrtrace++] = ids[i];
+    }
+}
+
+int k3_cache_dump_route(const K3Cache *c, const char *path)
+{
+    if (!c->rtrace || c->nrtrace == 0) return -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    const size_t n = fwrite(c->rtrace, sizeof(int32_t), (size_t)c->nrtrace, f);
+    fclose(f);
+    printf("wrote %s: %lld routed draws (%.1f KB)\n",
+           path, (long long)(c->nrtrace / 2), (double)c->nrtrace * 4 / 1024.0);
+    return n == (size_t)c->nrtrace ? 0 : -1;
 }
 
 int k3_cache_pin(K3Cache *c, int layer, int expert, int pin)

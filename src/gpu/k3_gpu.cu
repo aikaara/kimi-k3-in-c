@@ -1084,42 +1084,6 @@ static const K3ExpertRef *k3g_ref(K3Gpu *g, int layer, int expert)
 }
 
 /* ---- device expert cache ------------------------------------------------------ */
-/* Place ONE expert in a peer's HBM. Returns 0 when resident afterwards.
- *
- * Placement is round-robin over (layer, expert) rather than a contiguous split so a
- * layer's 896 experts spread evenly: a contiguous split would put whole layers on one
- * device and a token routing 16 experts inside one layer would serialise on it. */
-static int k3g_peer_place_one(K3Gpu *g, int layer, int expert)
-{
-    const int key = layer * g->cfg->n_experts + expert;
-    const K3ExpertRef *ref = k3g_ref(g, layer, expert);
-    if (!ref || !ref->contiguous) return -1;
-
-    const int p = key % (g->n_peer + 1);        /* 0 = device 0's own arena */
-    if (p == 0) { g->e_owner[key] = -1; return 0; }
-    K3Peer *P = &g->peer[p - 1];
-    if (P->e_slot_of[key] >= 0) { g->e_owner[key] = p - 1; return 0; }
-    if (P->e_used >= P->e_nslot) return -1;     /* caller decides: fall back to dev 0 */
-
-    K3ExpertQ q;
-    if (g->hcache->src.get(&g->hcache->src, layer, expert, &q) != 0) return -1;
-    const unsigned char *base = q.p1 - ref->m[0].p_off;
-
-    const int slot = P->e_used++;
-    unsigned char *dst = P->e_arena + (size_t)slot * P->e_slot_bytes;
-    if (cudaSetDevice(P->dev) != cudaSuccess) return -1;
-    /* Synchronous by design: this runs once at boot, and an async storm across six
-     * devices would need its own completion tracking for no benefit - the source is
-     * the host cache, which is already the slow side. */
-    cudaError_t e = cudaMemcpy(dst, base, (size_t)ref->nbytes, cudaMemcpyHostToDevice);
-    cudaSetDevice(g->dev);
-    if (e != cudaSuccess) { P->e_used--; return -1; }
-
-    P->e_slot_of[key] = slot;
-    g->e_owner[key] = p - 1;
-    return 0;
-}
-
 /* Build the three device pointers for an expert that lives on a PEER. Identical
  * arithmetic to the device-0 path; only the arena base differs. */
 static int k3g_peer_qptr(K3Gpu *g, int layer, int expert, K3GQPtr out[3])
@@ -1151,38 +1115,118 @@ static int k3g_peer_qptr(K3Gpu *g, int layer, int expert, K3GQPtr out[3])
  * Placement is best-effort by design: an expert that will not fit stays with device 0
  * and is served by the existing LRU. A partly-placed set degrades throughput, never
  * correctness. */
+typedef struct { int L, e, peer, slot; } K3Place;
+
 static int k3g_peer_place_all(K3Gpu *g)
 {
     if (g->n_peer <= 0) return 0;
     const K3Cfg *c = g->cfg;
-    const double t0 = k3g_now_s();
-    int64_t placed = 0, failed = 0;
-    double bytes = 0.0;
+
+    /* ---- 1. ownership, by CAPACITY rather than round-robin ----
+     * key % (n_peer+1) would hand device 0 a sixth of the set. Device 0 has the
+     * trunk and KV, so it has ~133 GB where each peer has ~283, and an even split
+     * would overflow it while leaving the peers half empty. Greedy assignment to
+     * whichever device has the most free slots fills all of them in proportion. */
+    int64_t *freeslots = (int64_t *)calloc((size_t)g->n_peer + 1, sizeof(int64_t));
+    if (!freeslots) return -1;
+    freeslots[0] = g->e_nslot;
+    for (int p = 0; p < g->n_peer; p++) freeslots[p + 1] = g->peer[p].e_nslot;
+
+    K3Place *work = (K3Place *)malloc((size_t)g->n_layers * c->n_experts * sizeof *work);
+    if (!work) { free(freeslots); return -1; }
+    int nwork = 0;
+    int64_t skipped = 0;
 
     for (int L = 0; L < g->n_layers; L++) {
         if (k3_is_dense(c, L)) continue;
         for (int e = 0; e < c->n_experts; e++) {
             const K3ExpertRef *ref = k3g_ref(g, L, e);
-            if (!ref) { failed++; continue; }
-            if (k3g_peer_place_one(g, L, e) == 0) {
-                placed++; bytes += (double)ref->nbytes;
-            } else {
-                failed++;
+            if (!ref || !ref->contiguous) { skipped++; continue; }
+            int best = 0;
+            for (int d = 1; d <= g->n_peer; d++)
+                if (freeslots[d] > freeslots[best]) best = d;
+            if (freeslots[best] <= 0) { skipped++; continue; }
+            freeslots[best]--;
+            const int key = L * c->n_experts + e;
+            if (best == 0) {
+                g->e_owner[key] = -1;               /* device 0 keeps it, via its LRU */
+                continue;
             }
-        }
-        if ((L % 8) == 0 || L == g->n_layers - 1) {
-            const double dt = k3g_now_s() - t0;
-            fprintf(stderr, "\rk3_gpu: placing experts, layer %d/%d  %.0f GB  "
-                            "%.2f GB/s      ", L, g->n_layers, bytes / 1e9,
-                    dt > 0 ? bytes / 1e9 / dt : 0.0);
-            fflush(stderr);
+            K3Peer *P = &g->peer[best - 1];
+            const int slot = P->e_used++;
+            P->e_slot_of[key] = slot;
+            g->e_owner[key] = best - 1;
+            work[nwork].L = L; work[nwork].e = e;
+            work[nwork].peer = best - 1; work[nwork].slot = slot;
+            nwork++;
         }
     }
+    free(freeslots);
+
+    /* ---- 2. read in parallel, with O_DIRECT ----
+     * MEASURED on this volume (docs/data/b300-storage-probe.txt): one buffered reader
+     * gets 0.17 GB/s and 256 O_DIRECT readers get 75.8 GB/s, a 445x spread. Buffered
+     * reads get WORSE with concurrency here - 15.6 GB/s at 8 threads down to 7.0 at
+     * 256 - because 1.5 TB through a 1.58 TB page cache is pure eviction churn. The
+     * previous placement loop was single-threaded AND buffered, the worst corner of
+     * that table, and measured 0.89 GB/s.
+     *
+     * k3_expert_load_direct already handles the alignment widening O_DIRECT needs;
+     * it existed for the CPU streamer and placement simply never called it. */
+    const char *nt_s = getenv("K3_GPU_PLACE_THREADS");
+    int nthreads = nt_s ? atoi(nt_s) : 256;
+    if (nthreads < 1) nthreads = 1;
+
+    const double t0 = k3g_now_s();
+    int64_t done = 0, failed = 0;
+    double bytes = 0.0;
+
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nthreads) reduction(+ : done, failed, bytes)
+#endif
+    {
+        const int64_t cap = g->e_slot_bytes + 2 * K3_ST_ALIGN;
+        unsigned char *buf = NULL;
+        /* Pinned: a pageable H2D stages through a driver bounce buffer, which at these
+         * volumes would become the new bottleneck. */
+        if (cudaMallocHost((void **)&buf, (size_t)cap) != cudaSuccess) buf = NULL;
+        int last_dev = -1;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+        for (int i = 0; i < nwork; i++) {
+            if (!buf) { failed++; continue; }
+            const K3Place *w = &work[i];
+            const K3ExpertRef *ref = k3g_ref(g, w->L, w->e);
+            if (!ref) { failed++; continue; }
+            int64_t poff = 0;
+            if (k3_expert_load_direct(g->st, ref, buf, cap, &poff) != ref->nbytes) {
+                failed++; continue;
+            }
+            K3Peer *P = &g->peer[w->peer];
+            if (P->dev != last_dev) {
+                if (cudaSetDevice(P->dev) != cudaSuccess) { failed++; continue; }
+                last_dev = P->dev;
+            }
+            unsigned char *dst = P->e_arena + (size_t)w->slot * P->e_slot_bytes;
+            if (cudaMemcpy(dst, buf + poff, (size_t)ref->nbytes,
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                failed++; continue;
+            }
+            done++; bytes += (double)ref->nbytes;
+        }
+        if (buf) cudaFreeHost(buf);
+    }
+    cudaSetDevice(g->dev);
+
     const double dt = k3g_now_s() - t0;
-    fprintf(stderr, "\rk3_gpu: placed %lld experts (%.0f GB) across %d peers in "
-                    "%.1f s (%.2f GB/s); %lld stayed on device 0            \n",
-            (long long)placed, bytes / 1e9, g->n_peer, dt,
-            dt > 0 ? bytes / 1e9 / dt : 0.0, (long long)failed);
+    fprintf(stderr, "k3_gpu: placed %lld experts (%.0f GB) across %d peers in %.1f s "
+                    "(%.1f GB/s, %d threads, O_DIRECT); %lld on device 0, %lld failed\n",
+            (long long)done, bytes / 1e9, g->n_peer, dt,
+            dt > 0 ? bytes / 1e9 / dt : 0.0, nthreads,
+            (long long)(g->n_layers * (int64_t)c->n_experts - nwork - skipped),
+            (long long)failed);
+    free(work);
     return 0;
 }
 

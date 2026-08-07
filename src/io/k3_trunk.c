@@ -126,6 +126,7 @@ int k3_trunk_open(K3Trunk *tr, const char *dir, const K3Cfg *c, int64_t budget_b
     free(txt);                      /* arena holds the strings; txt itself is done */
 
     snprintf(p, sizeof p, "%s/trunk.bin", dir);
+    tr->binpath = strdup(p);       /* preload opens its own fd per thread; see below */
     /* O_DIRECT, because the trunk is the one thing the page cache CANNOT help with.
      * Each streamed layer is read once per token and never reused before eviction, so
      * buffering it only copies every byte twice and evicts whatever else the cgroup was
@@ -282,20 +283,35 @@ int k3_trunk_open(K3Trunk *tr, const char *dir, const K3Cfg *c, int64_t budget_b
                 }
             const double t0 = now_s();
             int64_t bad = 0;
+            /* ONE FD PER THREAD, and this is the whole difference.
+             * Sharing tr->fd across 128 threads measured 0.9 GB/s on 108.8 GB. The
+             * storage probe, which opens a fresh descriptor per read, measured
+             * 62.6 GB/s at the same thread count and chunk size on the same volume.
+             * Expert placement sharing 97 descriptors landed in between at 4.5 GB/s.
+             * The pattern across all three: this filesystem parallelises per DESCRIPTOR,
+             * and threads sharing a handle serialise inside it. pread being thread-safe
+             * says nothing about whether it is concurrent. */
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 2) reduction(+ : bad)
+#pragma omp parallel num_threads(nthreads) reduction(+ : bad)
 #endif
-            for (int64_t j = 0; j < nchunk; j++) {
-                const K3TrunkLayer *lay = &tr->lay[pc[j].L];
-                unsigned char *dst = tr->pin[pc[j].L] + pc[j].off;
-                int64_t got = 0;
-                while (got < pc[j].len) {
-                    /* pread carries its own offset, so one fd is safe across threads. */
-                    ssize_t r = pread(tr->fd, dst + got, (size_t)(pc[j].len - got),
-                                      (off_t)(lay->file_off + pc[j].off + got));
-                    if (r <= 0) { bad++; break; }
-                    got += r;
+            {
+                int tfd = open(tr->binpath, O_RDONLY | (tr->direct ? O_DIRECT : 0));
+                if (tfd < 0) tfd = tr->fd;          /* fall back rather than fail */
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 2)
+#endif
+                for (int64_t j = 0; j < nchunk; j++) {
+                    const K3TrunkLayer *lay = &tr->lay[pc[j].L];
+                    unsigned char *dst = tr->pin[pc[j].L] + pc[j].off;
+                    int64_t got = 0;
+                    while (got < pc[j].len) {
+                        ssize_t r = pread(tfd, dst + got, (size_t)(pc[j].len - got),
+                                          (off_t)(lay->file_off + pc[j].off + got));
+                        if (r <= 0) { bad++; break; }
+                        got += r;
+                    }
                 }
+                if (tfd != tr->fd) close(tfd);
             }
             const double dt = now_s() - t0;
             double gb = 0.0;

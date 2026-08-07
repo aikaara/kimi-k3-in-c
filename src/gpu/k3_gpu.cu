@@ -1,3 +1,4 @@
+#define _GNU_SOURCE            /* O_DIRECT */
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * k3_gpu.cu - the CUDA backend: the same engine, with the per-token arithmetic on
@@ -48,6 +49,9 @@
 extern "C" {
 #include "k3.h"
 #include "k3_bind.h"
+#include <fcntl.h>
+#include <unistd.h>
+
 #include "k3_cache.h"
 #include "k3_load.h"
 #include "k3_st.h"
@@ -1199,10 +1203,28 @@ static int k3g_peer_place_all(K3Gpu *g)
             const K3Place *w = &work[i];
             const K3ExpertRef *ref = k3g_ref(g, w->L, w->e);
             if (!ref) { failed++; continue; }
+            /* OWN DESCRIPTOR PER READ. k3_expert_load_direct uses the shared
+             * st->dfd[shard], and 256 threads over 97 shared descriptors measured
+             * 4.5 GB/s while the storage probe - which opens a fresh fd per read -
+             * measured 75.8 GB/s on the same volume. The trunk preload sharing ONE fd
+             * managed 0.9. This filesystem parallelises per DESCRIPTOR; pread being
+             * thread-safe does not make it concurrent. */
             int64_t poff = 0;
-            if (k3_expert_load_direct(g->st, ref, buf, cap, &poff) != ref->nbytes) {
-                failed++; continue;
+            const int dfd = open(g->st->path[ref->shard], O_RDONLY | O_DIRECT);
+            if (dfd < 0) { failed++; continue; }
+            const int64_t astart = ref->off & ~(int64_t)(K3_ST_ALIGN - 1);
+            const int64_t alen = ((ref->off + ref->nbytes + K3_ST_ALIGN - 1)
+                                  & ~(int64_t)(K3_ST_ALIGN - 1)) - astart;
+            poff = ref->off - astart;
+            int64_t got = 0;
+            while (got < alen) {
+                const ssize_t r = pread(dfd, buf + got, (size_t)(alen - got),
+                                        (off_t)(astart + got));
+                if (r <= 0) break;
+                got += r;
             }
+            close(dfd);
+            if (got < poff + ref->nbytes) { failed++; continue; }
             K3Peer *P = &g->peer[w->peer];
             if (P->dev != last_dev) {
                 if (cudaSetDevice(P->dev) != cudaSuccess) { failed++; continue; }
@@ -2104,8 +2126,21 @@ static int k3g_moe_layer(K3Gpu *g, K3GLayer *gl, int L, int T)
          * reading it as routing would understate draws by exactly the hit rate it is
          * trying to measure. */
         k3_cache_note_route(g->hcache, L, idx, c->topk);
-        if (g->hcache->src.getmany)
-            g->hcache->src.getmany(&g->hcache->src, L, idx, c->topk);
+        /* Prefetch ONLY what device 0 must fetch itself. Warming the host cache for the
+         * whole top-k reads every expert off disk even when a peer already holds it in
+         * HBM - measured 139 GB of expert reads across 4 tokens with the full 1,330 GB
+         * set resident, which is the entire point of expert parallelism defeated by one
+         * line. With placement covering ~91% of routes, this removes ~91% of the I/O. */
+        if (g->hcache->src.getmany) {
+            int own_ids[K3_MAX_TOPK], n_own_pf = 0;
+            for (int j = 0; j < c->topk; j++) {
+                if (g->n_peer > 0 && g->e_owner &&
+                    g->e_owner[L * c->n_experts + idx[j]] >= 0) continue;
+                own_ids[n_own_pf++] = idx[j];
+            }
+            if (n_own_pf)
+                g->hcache->src.getmany(&g->hcache->src, L, own_ids, n_own_pf);
+        }
         if (g->e_arena_reg) {
             cudaEventRecord(g->e_fence, g->cs);
             cudaStreamWaitEvent(g->us, g->e_fence, 0);

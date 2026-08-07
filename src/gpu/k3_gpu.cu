@@ -1203,28 +1203,15 @@ static int k3g_peer_place_all(K3Gpu *g)
             const K3Place *w = &work[i];
             const K3ExpertRef *ref = k3g_ref(g, w->L, w->e);
             if (!ref) { failed++; continue; }
-            /* OWN DESCRIPTOR PER READ. k3_expert_load_direct uses the shared
-             * st->dfd[shard], and 256 threads over 97 shared descriptors measured
-             * 4.5 GB/s while the storage probe - which opens a fresh fd per read -
-             * measured 75.8 GB/s on the same volume. The trunk preload sharing ONE fd
-             * managed 0.9. This filesystem parallelises per DESCRIPTOR; pread being
-             * thread-safe does not make it concurrent. */
+            /* MEASURED: opening a descriptor per read made this SLOWER, 4.5 -> 3.3
+             * GB/s over 1,330 GB. The open() cost on this filesystem exceeds whatever
+             * per-descriptor concurrency it buys, so the shared st->dfd[] path stays.
+             * The storage probe's contrary result came from re-reading one warm 8 GB
+             * twelve times; see benchmarks/storage_probe.c. */
             int64_t poff = 0;
-            const int dfd = open(g->st->path[ref->shard], O_RDONLY | O_DIRECT);
-            if (dfd < 0) { failed++; continue; }
-            const int64_t astart = ref->off & ~(int64_t)(K3_ST_ALIGN - 1);
-            const int64_t alen = ((ref->off + ref->nbytes + K3_ST_ALIGN - 1)
-                                  & ~(int64_t)(K3_ST_ALIGN - 1)) - astart;
-            poff = ref->off - astart;
-            int64_t got = 0;
-            while (got < alen) {
-                const ssize_t r = pread(dfd, buf + got, (size_t)(alen - got),
-                                        (off_t)(astart + got));
-                if (r <= 0) break;
-                got += r;
+            if (k3_expert_load_direct(g->st, ref, buf, cap, &poff) != ref->nbytes) {
+                failed++; continue;
             }
-            close(dfd);
-            if (got < poff + ref->nbytes) { failed++; continue; }
             K3Peer *P = &g->peer[w->peer];
             if (P->dev != last_dev) {
                 if (cudaSetDevice(P->dev) != cudaSuccess) { failed++; continue; }

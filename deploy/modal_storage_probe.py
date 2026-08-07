@@ -33,7 +33,7 @@ trunk_vol = modal.Volume.from_name("kimi-k3-trunk")
     volumes={"/model": model_vol, "/trunk": trunk_vol},
     cpu=64, memory=262_144, ephemeral_disk=1_000_000, timeout=60 * 60,
 )
-def probe(gb: float = 8.0) -> str:
+def probe(gb: float = 12.0) -> str:
     out = []
 
     def sh(c):
@@ -49,18 +49,8 @@ def probe(gb: float = 8.0) -> str:
 
     env = dict(os.environ, OMP_NUM_THREADS="256")
 
-    out.append("=== NETWORK VOLUME (/model) ===")
+    out.append("=== REAL CHECKPOINT (/model, 1.56 TB, cold reads only) ===")
     out.append(subprocess.run(["/tmp/sp", "/model", str(gb)], env=env,
-                              capture_output=True, text=True).stdout)
-
-    # Local NVMe is the other candidate source. Copy a few shards over and measure the
-    # same pattern: if NVMe is 20 GB/s the answer is "stage locally once", and if it is
-    # 2 GB/s then no reader change reaches 30 s and the design must avoid the reload.
-    out.append("=== copying 6 shards to local NVMe ===")
-    out.append(sh("mkdir -p /tmp/nvme && ls /model/*.safetensors | head -6 | "
-                  "xargs -P 6 -I{} cp {} /tmp/nvme/ && du -sh /tmp/nvme"))
-    out.append("=== LOCAL NVMe (/tmp/nvme) ===")
-    out.append(subprocess.run(["/tmp/sp", "/tmp/nvme", str(gb)], env=env,
                               capture_output=True, text=True).stdout)
 
     text = "\n".join(out)
@@ -69,12 +59,15 @@ def probe(gb: float = 8.0) -> str:
 
 
 @app.local_entrypoint()
-def main(gb: float = 8.0):
+def main(gb: float = 12.0):
     txt = probe.remote(gb)
     os.makedirs("docs/data", exist_ok=True)
     p = "docs/data/b300-storage-probe.txt"
     with open(p, "w") as f:
-        f.write("# Cold-start ceiling: how fast can 1.56 TB reach the container?\n")
-        f.write("# benchmarks/storage_probe.c. Placement measured 0.89 GB/s;\n")
-        f.write("# a 30 s cold start needs 52 GB/s.\n\n" + txt + "\n")
+        f.write("# Cold-start ceiling, COLD READS ONLY, real checkpoint.\n")
+        f.write("# The previous version of this probe re-read one warm 8 GB twelve\n")
+        f.write("# times and reported 75.8 GB/s; the engine's real cold bulk reads\n")
+        f.write("# measured 1.4 GB/s (108.8 GB trunk) and 3.3-4.5 GB/s (1,330 GB of\n")
+        f.write("# experts). Every read below is fresh bytes, and the last table asks\n")
+        f.write("# whether the ceiling is per PROCESS or per CONTAINER.\n\n" + txt + "\n")
     print(f"\nwrote {p}")

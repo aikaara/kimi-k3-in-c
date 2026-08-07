@@ -1,28 +1,36 @@
-/* storage_probe.c - how fast can 1.56 TB actually reach this container?
+/* storage_probe.c - how fast can the real checkpoint actually reach this container?
  *
- * THE TARGET
- *   A 30-second cold start for Kimi K3 means 1,560 GB of trunk plus experts in 30 s,
- *   which is 52 GB/s sustained. Expert placement on 6 x B300 currently runs at
- *   0.89 GB/s - a 58x gap - and the first question is how much of that is the storage
- *   and how much is our serial, one-expert-at-a-time read pattern.
+ * WHAT THE FIRST VERSION GOT WRONG
+ *   It read 8 GB and then re-read THE SAME 8 GB for every row of the sweep: the shard
+ *   and offset came from the loop counter, which restarts identically each run. So only
+ *   the first row was a cold read and the rest could be served from any cache in the
+ *   volume layer. It reported 75.8 GB/s at 256 threads while the engine's genuinely
+ *   cold bulk reads - 108.8 GB of trunk, 1,330 GB of experts - measured 1.4 and
+ *   4.5 GB/s. A warm cache explains that gap at least as well as anything about
+ *   descriptors, and the first version could not tell the two apart.
  *
- * WHAT IT VARIES, AND WHY EACH MATTERS
- *   THREADS. The measured volume difference between one reader and many was 37 MB/s
- *   vs ~400 MB/s on this project. A network-backed filesystem serves concurrent
- *   requests from many backends; a single stream talks to one. Placement is currently
- *   a single stream, so this is the first suspect.
+ * WHAT THIS ONE DOES
+ *   COLD BY CONSTRUCTION. A global cursor hands every read a byte range no earlier read
+ *   in this process has touched, so each row starts where the previous one stopped and
+ *   nothing is ever read twice. With the checkpoint at 1.56 TB there is far more data
+ *   than cache anywhere in the path.
  *
- *   BLOCK SIZE. An expert is 17.55 MB. Reading in expert-sized units is the honest
- *   test; a 1 GB sequential read would flatter a design that will never issue one.
+ *   Reads are whole 17.55 MB expert-sized blocks at aligned offsets, which is the unit
+ *   placement actually issues.
  *
- *   O_DIRECT. The page cache cannot help when the working set is 1.5 TB against
- *   1.58 TB of RAM, and buffered reads pay a copy plus eviction pressure. The trunk
- *   streamer already bypasses it; placement does not.
+ *   Each row reports its own byte range so the "no overlap" claim is checkable from the
+ *   output rather than taken on trust.
  *
- * Reports GB/s and the implied full-model load time, because GB/s alone does not say
- * whether the goal is reachable.
+ * THE THREE VARIABLES, and why each is separated
+ *   THREADS      concurrency.
+ *   DESCRIPTORS  shared fd vs one open() per read. The engine shares descriptors and is
+ *                slow; the old probe opened per read and was fast. That difference was
+ *                never isolated from the caching artefact above.
+ *   FILES        one file vs many. trunk.bin is a single 108.8 GB file and loads far
+ *                slower than the 97-shard expert set, which is the other candidate
+ *                explanation and equally unproven.
  *
- * usage: storage_probe <dir> [gb_to_read]
+ * usage: storage_probe <dir> [gb_per_row]
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -32,13 +40,15 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
-#define MODEL_GB 1560.0            /* trunk + routed experts */
 #define EXPERT_BYTES (17547264L)
+#define ALIGN 4096L
+#define MODEL_GB 1439.0            /* trunk + placed experts, the real boot load */
 
 static double now_s(void)
 {
@@ -48,7 +58,14 @@ static double now_s(void)
 
 typedef struct { char path[1024]; long size; } Shard;
 
-static int collect(const char *dir, Shard **out)
+static Shard *SH; static int NSH;
+static long long TOTAL;
+
+/* A single monotonic cursor over the whole shard set, in blocks. Handing out block N
+ * exactly once is what makes every read in this process cold. */
+static long long CURSOR = 0;
+
+static int collect(const char *dir)
 {
     DIR *d = opendir(dir);
     if (!d) { perror("opendir"); return 0; }
@@ -70,85 +87,170 @@ static int collect(const char *dir, Shard **out)
         n++;
     }
     closedir(d);
-    *out = s;
+    SH = s; NSH = n;
+    TOTAL = 0;
+    for (int i = 0; i < n; i++) TOTAL += s[i].size / EXPERT_BYTES;
     return n;
 }
 
-/* Reads `want` bytes in expert-sized chunks scattered across the shard set, which is
- * the pattern placement issues. Sequential whole-file reads would measure a different
- * and easier problem. */
-static double run(Shard *sh, int nsh, int threads, long chunk, int direct,
-                  double want_gb)
+/* Block b -> (shard, offset). Blocks walk shard 0 to the end, then shard 1, and so on,
+ * so consecutive blocks stay in one file and the FILE count a row touches is a function
+ * of how much it reads - reported below so it is visible rather than assumed. */
+static int locate(long long b, int *shard, long *off)
 {
-    const long want = (long)(want_gb * 1e9);
-    const long nchunk = want / chunk;
-    double t0 = now_s();
-    long done = 0;
+    for (int i = 0; i < NSH; i++) {
+        long blocks = SH[i].size / EXPERT_BYTES;
+        if (b < blocks) {
+            *shard = i;
+            *off = (long)(b * EXPERT_BYTES) & ~(ALIGN - 1);
+            return 0;
+        }
+        b -= blocks;
+    }
+    return -1;
+}
 
+/* one_fd < 0: open a fresh descriptor per read (what the old probe did)
+ * one_fd >= 0: every thread shares this descriptor (what the engine did) */
+static double run(int threads, int direct, int per_read_fd, double want_gb,
+                  long long *first, long long *last, int *nfiles)
+{
+    const long long nblk = (long long)(want_gb * 1e9 / EXPERT_BYTES);
+    const long long start = CURSOR;
+    if (start + nblk > TOTAL) return -1.0;        /* out of unread data */
+    CURSOR += nblk;
+    *first = start; *last = start + nblk - 1;
+
+    int s0 = 0, s1 = 0; long tmp;
+    locate(start, &s0, &tmp); locate(start + nblk - 1, &s1, &tmp);
+    *nfiles = s1 - s0 + 1;
+
+    /* Shared-descriptor mode opens one fd per FILE up front, mirroring the engine. */
+    int *shared = NULL;
+    if (!per_read_fd) {
+        shared = (int *)malloc((size_t)NSH * sizeof(int));
+        for (int i = 0; i < NSH; i++)
+            shared[i] = open(SH[i].path, O_RDONLY | (direct ? O_DIRECT : 0));
+    }
+
+    double t0 = now_s();
+    long long done = 0;
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(threads) schedule(dynamic, 1) reduction(+ : done)
 #endif
-    for (long i = 0; i < nchunk; i++) {
-        const int si = (int)(((unsigned long)i * 2654435761u) % (unsigned)nsh);
-        const long slots = sh[si].size / chunk;
-        if (slots <= 0) continue;
-        const long off = (long)(((unsigned long)i * 40503u) % (unsigned long)slots) * chunk;
-
-        int flags = O_RDONLY;
-#ifdef O_DIRECT
-        if (direct) flags |= O_DIRECT;
-#endif
-        int fd = open(sh[si].path, flags);
+    for (long long k = 0; k < nblk; k++) {
+        int sh; long off;
+        if (locate(start + k, &sh, &off) != 0) continue;
+        int fd = per_read_fd ? open(SH[sh].path, O_RDONLY | (direct ? O_DIRECT : 0))
+                             : shared[sh];
         if (fd < 0) continue;
         void *buf = NULL;
-        if (posix_memalign(&buf, 4096, (size_t)chunk) != 0) { close(fd); continue; }
-        long got = pread(fd, buf, (size_t)chunk, off);
-        if (got > 0) done += got;
-        free(buf);
-        close(fd);
+        if (posix_memalign(&buf, ALIGN, (size_t)EXPERT_BYTES) == 0) {
+            long got = pread(fd, buf, (size_t)EXPERT_BYTES, off);
+            if (got > 0) done += got;
+            free(buf);
+        }
+        if (per_read_fd) close(fd);
     }
     double dt = now_s() - t0;
+    if (shared) {
+        for (int i = 0; i < NSH; i++) if (shared[i] >= 0) close(shared[i]);
+        free(shared);
+    }
     return dt > 0 ? (double)done / dt / 1e9 : 0.0;
 }
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) { fprintf(stderr, "usage: %s <dir> [gb]\n", argv[0]); return 2; }
-    const char *dir = argv[1];
-    double gb = (argc > 2) ? atof(argv[2]) : 8.0;
+    if (argc < 2) { fprintf(stderr, "usage: %s <dir> [gb_per_row]\n", argv[0]); return 2; }
+    double gb = (argc > 2) ? atof(argv[2]) : 12.0;
 
-    Shard *sh = NULL;
-    int nsh = collect(dir, &sh);
-    if (!nsh) { fprintf(stderr, "no readable shards in %s\n", dir); return 1; }
-    printf("%s: %d shards\n", dir, nsh);
-    printf("target for a 30 s cold start: %.0f GB / 30 s = %.1f GB/s\n\n",
-           MODEL_GB, MODEL_GB / 30.0);
+    if (!collect(argv[1])) { fprintf(stderr, "no shards in %s\n", argv[1]); return 1; }
+    printf("%s: %d shards, %lld blocks of 17.55 MB (%.0f GB total)\n",
+           argv[1], NSH, TOTAL, (double)TOTAL * EXPERT_BYTES / 1e9);
+    printf("EVERY ROW READS FRESH BYTES - no block is read twice in this process.\n");
+    printf("%.0f GB per row; the boot load is %.0f GB.\n\n", gb, MODEL_GB);
 
-    printf("%-8s %-10s %-8s %10s %14s\n",
-           "THREADS", "CHUNK", "O_DIRECT", "GB/s", "FULL LOAD");
-    printf("---------------------------------------------------------\n");
+    printf("%-8s %-9s %-11s %8s %7s %10s %14s\n",
+           "THREADS", "O_DIRECT", "FD", "GB/s", "FILES", "BLOCKS", "BOOT LOAD");
+    printf("---------------------------------------------------------------------------\n");
 
-    const int thr[] = {1, 8, 32, 64, 128, 256};
+    const int thr[] = {1, 16, 64, 128, 256};
     for (size_t i = 0; i < sizeof thr / sizeof *thr; i++) {
-        for (int direct = 0; direct <= 1; direct++) {
-            double bw = run(sh, nsh, thr[i], EXPERT_BYTES, direct, gb);
-            printf("%-8d %-10s %-8s %10.2f %11.0f s\n", thr[i], "17.55 MB",
-                   direct ? "yes" : "no", bw, bw > 0 ? MODEL_GB / bw : 0.0);
+        for (int per_read = 1; per_read >= 0; per_read--) {
+            long long f = 0, l = 0; int nf = 0;
+            double bw = run(thr[i], 1, per_read, gb, &f, &l, &nf);
+            if (bw < 0) { printf("  (out of unread data)\n"); goto done; }
+            printf("%-8d %-9s %-11s %8.2f %7d %5lld-%-5lld %11.0f s\n",
+                   thr[i], "yes", per_read ? "per read" : "shared",
+                   bw, nf, f, l, bw > 0 ? MODEL_GB / bw : 0.0);
             fflush(stdout);
         }
     }
 
-    /* Larger blocks say whether the limit is per-request overhead or raw throughput.
-     * If 64 MB is much faster than 17.55 MB, coalescing adjacent experts into one
-     * read is worth doing; if not, the link itself is the wall. */
-    printf("\nblock-size sweep at 128 threads, O_DIRECT:\n");
-    const long blk[] = {1L << 20, 4L << 20, EXPERT_BYTES, 64L << 20, 256L << 20};
-    for (size_t i = 0; i < sizeof blk / sizeof *blk; i++) {
-        double bw = run(sh, nsh, 128, blk[i], 1, gb);
-        printf("  %6ld MB : %8.2f GB/s  -> %5.0f s full load\n",
-               blk[i] >> 20, bw, bw > 0 ? MODEL_GB / bw : 0.0);
+    /* ---- IS THE CEILING PER PROCESS OR PER CONTAINER? ----
+     * Every cold bulk read so far - trunk 1.4 GB/s, placement 3.3-4.5 - came from ONE
+     * process. If the limit is per process, sharding the boot load across several
+     * processes removes it and the 45 s target is reachable; if it is per container or
+     * per mount, no restructuring helps and the load must shrink instead. Nothing
+     * measured so far separates those, and they imply opposite designs.
+     *
+     * Each child gets a DISJOINT range so the aggregate is real work, not the same
+     * bytes counted N times. Threads are divided among children so total concurrency
+     * stays fixed and the only variable is how many processes carry it. */
+    printf("\n--- per-process or per-container? (256 threads split across N procs) ---\n");
+    printf("%-8s %-9s %10s %14s\n", "PROCS", "THR/PROC", "AGG GB/s", "BOOT LOAD");
+    for (int np = 1; np <= 8; np *= 2) {
+        const int tpp = 256 / np;
+        const long long nblk = (long long)(gb * 1e9 / EXPERT_BYTES);
+        if (CURSOR + nblk * np > TOTAL) { printf("  (out of unread data)\n"); break; }
+        const long long base = CURSOR;
+        CURSOR += nblk * (long long)np;
+
+        double t0 = now_s();
+        for (int c = 0; c < np; c++) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                long long done = 0;
+                const long long mystart = base + (long long)c * nblk;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(tpp) schedule(dynamic, 1) reduction(+ : done)
+#endif
+                for (long long k = 0; k < nblk; k++) {
+                    int sh; long off;
+                    if (locate(mystart + k, &sh, &off) != 0) continue;
+                    int fd = open(SH[sh].path, O_RDONLY | O_DIRECT);
+                    if (fd < 0) continue;
+                    void *buf = NULL;
+                    if (posix_memalign(&buf, ALIGN, (size_t)EXPERT_BYTES) == 0) {
+                        long got = pread(fd, buf, (size_t)EXPERT_BYTES, off);
+                        if (got > 0) done += got;
+                        free(buf);
+                    }
+                    close(fd);
+                }
+                _exit(0);
+            }
+        }
+        for (int c = 0; c < np; c++) { int st; wait(&st); }
+        const double dt = now_s() - t0;
+        const double agg = dt > 0 ? (double)nblk * np * EXPERT_BYTES / dt / 1e9 : 0.0;
+        printf("%-8d %-9d %10.2f %11.0f s\n", np, tpp, agg,
+               agg > 0 ? MODEL_GB / agg : 0.0);
         fflush(stdout);
     }
-    free(sh);
+
+    /* Buffered, for contrast, on fresh bytes. */
+    {
+        long long f = 0, l = 0; int nf = 0;
+        double bw = run(128, 0, 1, gb, &f, &l, &nf);
+        if (bw >= 0)
+            printf("%-8d %-9s %-11s %8.2f %7d %5lld-%-5lld %11.0f s\n",
+                   128, "no", "per read", bw, nf, f, l, bw > 0 ? MODEL_GB / bw : 0.0);
+    }
+done:
+    printf("\ncursor ended at block %lld of %lld (%.0f GB read, all distinct)\n",
+           CURSOR, TOTAL, (double)CURSOR * EXPERT_BYTES / 1e9);
+    free(SH);
     return 0;
 }

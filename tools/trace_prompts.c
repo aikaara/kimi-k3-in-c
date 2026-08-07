@@ -173,6 +173,12 @@ int main(int argc, char **argv)
         char tpath[1024];
         snprintf(tpath, sizeof tpath, "%s/expert_trace.bin", out_dir);
         k3_cache_dump_trace(cache, tpath);
+        /* TRUE routing, not the device-miss residual. This is what makes an offline
+         * batch simulation exact: with every position's top-16 recorded, the union of
+         * any B positions - drawn from any mix of prompts - is a set operation rather
+         * than a modelling assumption. */
+        snprintf(tpath, sizeof tpath, "%s/expert_route.bin", out_dir);
+        k3_cache_dump_route(cache, tpath);
     }
 
     fprintf(mf, "\n  ]\n}\n");
@@ -182,6 +188,9 @@ int main(int argc, char **argv)
     snprintf(tpath, sizeof tpath, "%s/expert_trace.bin", out_dir);
     if (k3_cache_dump_trace(cache, tpath) != 0)
         fprintf(stderr, "WARNING: final trace dump failed\n");
+    snprintf(tpath, sizeof tpath, "%s/expert_route.bin", out_dir);
+    if (k3_cache_dump_route(cache, tpath) != 0)
+        fprintf(stderr, "WARNING: route dump failed (GPU path only)\n");
     printf("\nwrote %s (%lld requests) and %s\n",
            tpath, (long long)cache->ntrace, mpath);
 

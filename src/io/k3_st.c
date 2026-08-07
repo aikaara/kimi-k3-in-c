@@ -452,41 +452,37 @@ int k3_st_open(K3St *s, const char *dir)
         }
         fprintf(stderr, "st: tot=%zu pool=%zu allocated\n", tot, pool);
         b.cap = tot; s->strcap = pool ? pool : 1;
+        /* BLOCK COPY, not per-name.
+         * Each shard's pool is already a packed run of exactly strlen_ bytes with the
+         * names NUL-separated, and b.noff holds offsets into it. Copying the whole run
+         * and rebasing the offsets is exact by construction: the bytes moved equal the
+         * bytes counted, with no strlen() in the loop to disagree with what push()
+         * recorded. The previous per-name version consumed ~110 bytes where push had
+         * accounted 76, overran the pool at shard 66 and corrupted the heap.
+         *
+         * It is also 97 memcpys instead of 497,220. */
+        size_t base = 0;
         for (int i = 0; i < nf; i++) {
-            for (size_t j = 0; j < ss[i].b.n; j++) {
-                /* Bounds are CHECKED, not assumed. The sizes above are derived from the
-                 * same counters this loop walks, so a mismatch means one of them is
-                 * wrong - and silently writing past either buffer corrupts the heap and
-                 * surfaces as a segfault somewhere unrelated, which is exactly how this
-                 * cost several blind runs. */
-                if (b.n >= tot || s->strlen_ > pool) {
-                    fprintf(stderr, "k3_st: merge overflow at shard %d tensor %zu "
-                            "(n=%zu/%zu strlen=%zu/%zu)\n",
-                            i, j, b.n, tot, s->strlen_, pool);
-                    for (int q = i; q < nf; q++) {
-                        free(ss[q].b.t); free(ss[q].b.noff); free(ss[q].st.strpool);
-                    }
-                    free(ss); free(b.t); free(b.noff);
-                    k3_st_close(s); return -1;
+            if (base + ss[i].st.strlen_ > pool) {
+                fprintf(stderr, "k3_st: pool overflow at shard %d (%zu + %zu > %zu)\n",
+                        i, base, ss[i].st.strlen_, pool);
+                for (int q = 0; q < nf; q++) {
+                    free(ss[q].b.t); free(ss[q].b.noff); free(ss[q].st.strpool);
                 }
-                const char *nm = ss[i].st.strpool + ss[i].b.noff[j];
-                const size_t nl = strlen(nm) + 1;
-                if (s->strlen_ + nl > pool) {
-                    fprintf(stderr, "k3_st: name pool overflow at shard %d tensor %zu "
-                            "(%zu + %zu > %zu)\n", i, j, s->strlen_, nl, pool);
-                    for (int q = i; q < nf; q++) {
-                        free(ss[q].b.t); free(ss[q].b.noff); free(ss[q].st.strpool);
-                    }
-                    free(ss); free(b.t); free(b.noff);
-                    k3_st_close(s); return -1;
-                }
-                memcpy(s->strpool + s->strlen_, nm, nl);
-                b.noff[b.n] = s->strlen_;
-                b.t[b.n] = ss[i].b.t[j];
-                s->strlen_ += nl;
+                free(ss); free(b.t); free(b.noff);
+                k3_st_close(s); return -1;
+            }
+            if (ss[i].st.strlen_)
+                memcpy(s->strpool + base, ss[i].st.strpool, ss[i].st.strlen_);
+            for (size_t k = 0; k < ss[i].b.n; k++) {
+                b.noff[b.n] = base + ss[i].b.noff[k];
+                b.t[b.n]    = ss[i].b.t[k];
                 b.n++;
             }
+            base += ss[i].st.strlen_;
         }
+        s->strlen_ = base;
+
         /* Frees moved OUT of the merge loop: freeing a shard's pool while later
          * iterations still index the same array made any bug here look like heap
          * corruption rather than a bounds error. */

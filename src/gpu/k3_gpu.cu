@@ -1010,7 +1010,7 @@ static int k3g_expert_get(K3Gpu *g, int layer, int expert, K3GQPtr out[3])
 /* Locate the contiguous host region a bound layer lives in. Shard-bound layers own
  * a blob; trunk-bound layers live in the streamer's pinned prefix or ring slot. */
 static int k3g_host_region(K3Gpu *g, int L, const K3LayerBind *hb_lay,
-                           const unsigned char **base, size_t *nbytes)
+                           const unsigned char **base, size_t *nbytes, int quiet)
 {
     if (hb_lay->blob) {
         *base = (const unsigned char *)hb_lay->blob;
@@ -1031,7 +1031,13 @@ static int k3g_host_region(K3Gpu *g, int L, const K3LayerBind *hb_lay,
             return 0;
         }
     }
-    fprintf(stderr, "k3_gpu: layer %d has no locatable host region\n", L);
+    /* Caller decides whether this is news. At BOOT it is routine and recoverable: an
+     * unpinned trunk layer simply binds from the shard set instead, so the layer still
+     * reaches HBM and only cold-start time suffers. Printing per layer emitted 82
+     * identical lines that read like a fault and hid the one number that matters - how
+     * many, and what it cost. During RING UPLOAD the same failure is real. */
+    if (!quiet)
+        fprintf(stderr, "k3_gpu: layer %d has no locatable host region\n", L);
     return -1;
 }
 
@@ -1055,7 +1061,7 @@ static K3GLayer *k3g_layer(K3Gpu *g, int L)
             src = &own; used_own = 1;
         }
         const unsigned char *base; size_t nb;
-        if (k3g_host_region(g, L, src, &base, &nb) != 0 || nb > g->ring_bytes) {
+        if (k3g_host_region(g, L, src, &base, &nb, 0) != 0 || nb > g->ring_bytes) {
             if (nb > g->ring_bytes)
                 fprintf(stderr, "k3_gpu: layer %d (%zu bytes) exceeds the ring slot "
                                 "(%zu)\n", L, nb, g->ring_bytes);
@@ -1424,6 +1430,7 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
     }
     g->npin = npin;
 
+    int n_from_shards = 0;
     for (int Lx = 0; Lx < npin; Lx++) {
         /* Pinned layers upload once. PREFER THE PACKED TRUNK when one is mounted:
          * it holds exactly the 109 GB of dense per-layer weights in one file at
@@ -1443,7 +1450,7 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
 
         if (g->trunk && Lx < g->trunk->n_layers &&
             k3_trunk_bind(g->trunk, c, Lx, &g->lay[Lx]) == 0 &&
-            k3g_host_region(g, Lx, &g->lay[Lx], &hbase, &hbytes) == 0 && hbytes) {
+            k3g_host_region(g, Lx, &g->lay[Lx], &hbase, &hbytes, 1) == 0 && hbytes) {
             own = g->lay[Lx];
             from_trunk = 1;
         }
@@ -1487,7 +1494,18 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
         /* A trunk-bound layer points into the STREAMER's pinned slot, which the
          * streamer owns and recycles; freeing it here would be a double free. */
         if (!from_trunk) k3_bind_free(&own);
+        if (!from_trunk) n_from_shards++;
     }
+    /* One line instead of one per layer, and it states the CONSEQUENCE. Falling back
+     * to the shard set is correct but slow to boot: the packed trunk is 108.81 GB at
+     * known offsets, the same tensors in the shard set are scattered through 1.56 TB.
+     * Raising --trunk-gb above the packed size is the fix, and the message says so
+     * rather than leaving the operator to infer it from silence. */
+    if (n_from_shards > 0)
+        fprintf(stderr, "k3_gpu: %d of %d layers bound from the SHARD SET, not the "
+                        "packed trunk (--trunk-gb pinned only %d); correct but a "
+                        "slower cold start\n",
+                n_from_shards, npin, g->trunk ? g->trunk->npin : 0);
     g->ring_layer[0] = g->ring_layer[1] = -1;
     if (npin < g->n_layers) {
         for (int i = 0; i < 2; i++) {

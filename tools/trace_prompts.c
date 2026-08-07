@@ -67,6 +67,12 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) eo.use_gpu = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--vram-gb") && i + 1 < argc) eo.vram_gb = atof(argv[++i]);
         else if (!strcmp(argv[i], "--cache-gb") && i + 1 < argc) eo.cache_gb = atof(argv[++i]);
+        /* Must be >= the packed trunk (108.81 GB) or the streamer pins only a prefix and
+         * the GPU reports "layer N has no locatable host region" for every unpinned
+         * layer - it cannot upload weights that live in a rotating ring buffer. The
+         * 16 GB default pins 11 of 93 layers, which silently costs a trunk re-stream
+         * per token. */
+        else if (!strcmp(argv[i], "--trunk-gb") && i + 1 < argc) eo.trunk_gb = atof(argv[++i]);
         else if (!strcmp(argv[i], "--gen") && i + 1 < argc) gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-positions") && i + 1 < argc)
             eo.max_positions = atoi(argv[++i]);

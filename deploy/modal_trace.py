@@ -56,8 +56,8 @@ MODEL_DIR, TRUNK_DIR, TRACE_DIR = "/model", "/trunk", "/traces"
     memory=1_048_576,
     ephemeral_disk=1_900_000,
 )
-def trace(gen: int = 16, cache_gb: float = 900.0, vram_gb: float = 280.0,
-          max_positions: int = 4096) -> str:
+def trace(gen: int = 16, cache_gb: float = 700.0, vram_gb: float = 280.0,
+          max_positions: int = 4096, trunk_gb: float = 120.0) -> str:
     import shutil, time
     subprocess.run(["nvidia-smi", "-L"])
 
@@ -90,6 +90,11 @@ def trace(gen: int = 16, cache_gb: float = 900.0, vram_gb: float = 280.0,
     cmd = [exe, MODEL_DIR, "--tok", MODEL_DIR, "--trunk", trunk_dir,
            "--prompts", "benchmarks/trace_prompts.txt", "--out", out_dir,
            "--gpu", "0", "--vram-gb", str(vram_gb), "--cache-gb", str(cache_gb),
+           # Above the 108.81 GB packed trunk. The 16 GB default pins 11 of 93 layers,
+           # so the other 82 bind from the scattered 1.56 TB shard set instead - correct
+           # but a much slower cold start. cache_gb drops to 700 to keep
+           # trunk + cache inside the 1 TiB request.
+           "--trunk-gb", str(trunk_gb),
            "--gen", str(gen), "--max-positions", str(max_positions)]
     print("launching:", " ".join(cmd), flush=True)
     r = subprocess.run(cmd, cwd="/opt/k3", env=env)

@@ -389,11 +389,70 @@ int k3_st_open(K3St *s, const char *dir)
     if (!s->fd || !s->dfd) { k3_st_close(s); return -1; }
     for (int i = 0; i < nf; i++) { s->fd[i] = -1; s->dfd[i] = -1; }
 
+    /* ---- scan shard headers IN PARALLEL ----
+     * 97 shards were scanned one at a time, and each scan is an open plus two preads
+     * plus a JSON parse against a network volume. Measured on a 6 x B300 run: 44 s
+     * elapsed between launch and the tokenizer banner, dominating a 45 s cold-start
+     * budget, and none of it was weights.
+     *
+     * scan_shard touches K3St only through the string pool, so giving each shard its
+     * own pool makes the scans independent; the merge below re-interns names in SHARD
+     * ORDER so tensor indices stay identical to the serial version. Anything that
+     * depended on discovery order still sees exactly what it saw before. */
     Build b; memset(&b, 0, sizeof b);
-    for (int i = 0; i < nf; i++) {
-        if (scan_shard(s, &b, i, files[i]) < 0) {
-            free(b.t); free(b.noff); k3_st_close(s); return -1;
+    {
+        typedef struct { K3St st; Build b; int rc; } ShardScan;
+        ShardScan *ss = (ShardScan *)calloc((size_t)nf, sizeof *ss);
+        if (!ss) { k3_st_close(s); return -1; }
+
+        const char *nt_s = getenv("K3_ST_SCAN_THREADS");
+        int nthreads = nt_s ? atoi(nt_s) : 64;
+        if (nthreads < 1) nthreads = 1;
+        if (nthreads > nf) nthreads = nf;
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1)
+#endif
+        for (int i = 0; i < nf; i++)
+            ss[i].rc = scan_shard(&ss[i].st, &ss[i].b, i, files[i]);
+
+        int bad = -1;
+        for (int i = 0; i < nf; i++) if (ss[i].rc < 0) { bad = i; break; }
+        if (bad >= 0) {
+            for (int i = 0; i < nf; i++) {
+                free(ss[i].b.t); free(ss[i].b.noff); free(ss[i].st.strpool);
+            }
+            free(ss);
+            k3_st_close(s);
+            return -1;
         }
+
+        size_t tot = 0, pool = 0;
+        for (int i = 0; i < nf; i++) { tot += ss[i].b.n; pool += ss[i].st.strlen_; }
+        b.t    = (K3Tensor *)malloc(tot * sizeof *b.t);
+        b.noff = (size_t   *)malloc(tot * sizeof *b.noff);
+        s->strpool = (char *)malloc(pool ? pool : 1);
+        if (!b.t || !b.noff || !s->strpool) {
+            for (int i = 0; i < nf; i++) {
+                free(ss[i].b.t); free(ss[i].b.noff); free(ss[i].st.strpool);
+            }
+            free(ss); free(b.t); free(b.noff);
+            k3_st_close(s); return -1;
+        }
+        b.cap = tot; s->strcap = pool ? pool : 1;
+        for (int i = 0; i < nf; i++) {
+            for (size_t j = 0; j < ss[i].b.n; j++) {
+                const char *nm = ss[i].st.strpool + ss[i].b.noff[j];
+                const size_t nl = strlen(nm) + 1;
+                memcpy(s->strpool + s->strlen_, nm, nl);
+                b.noff[b.n] = s->strlen_;
+                b.t[b.n] = ss[i].b.t[j];
+                s->strlen_ += nl;
+                b.n++;
+            }
+            free(ss[i].b.t); free(ss[i].b.noff); free(ss[i].st.strpool);
+        }
+        free(ss);
     }
 
     /* Resolve names now that the pool has stopped moving. Storing char* during the scan

@@ -1403,11 +1403,24 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
     g->npin = npin;
 
     for (int Lx = 0; Lx < npin; Lx++) {
-        /* Pinned layers upload once from a fresh shard bind, so this works the same
-         * with and without a packed trunk. The transient host blob is freed after. */
+        /* Pinned layers upload once. PREFER THE PACKED TRUNK when one is mounted:
+         * it holds exactly the 109 GB of dense per-layer weights in one file at
+         * known offsets, against 113 GB of the same tensors scattered through a
+         * 1.56 TB shard set whose other 92% is routed experts this loop never
+         * touches. On a network filesystem that difference is the whole cold start -
+         * it is why the deploy was copying 1.56 TB locally to then read 113 GB.
+         * The transient host blob is freed after upload either way. */
         K3LayerBind own; memset(&own, 0, sizeof own);
-        if (k3_bind_layer(g->st, c, Lx, &own) != 0) {
-            snprintf(err, errsz, "shard bind failed at layer %d", Lx);
+        int from_trunk = 0;
+        if (g->trunk && Lx < g->trunk->n_layers) {
+            if (k3_trunk_bind(g->trunk, c, Lx, &g->lay[Lx]) == 0) {
+                own = g->lay[Lx];
+                from_trunk = 1;
+            }
+        }
+        if (!from_trunk && k3_bind_layer(g->st, c, Lx, &own) != 0) {
+            snprintf(err, errsz, "bind failed at layer %d (no trunk, and the shard "
+                     "set could not supply it)", Lx);
             return -1;
         }
         if (cudaMalloc(&g->L[Lx].blob, own.nbytes) != cudaSuccess ||
@@ -1422,11 +1435,13 @@ static int k3g_open_impl(K3Gpu *g, double vram_gb, char *err, size_t errsz)
         k3g_translate_layer(&g->L[Lx], &own, own.blob, own.nbytes, g->L[Lx].blob);
         if (k3g_stash_bias(g, &g->L[Lx], &own) != 0) {
             snprintf(err, errsz, "oom");
-            k3_bind_free(&own);
+            if (!from_trunk) k3_bind_free(&own);
             return -1;
         }
         g->L[Lx].resident = 1;
-        k3_bind_free(&own);
+        /* A trunk-bound layer points into the STREAMER's pinned slot, which the
+         * streamer owns and recycles; freeing it here would be a double free. */
+        if (!from_trunk) k3_bind_free(&own);
     }
     g->ring_layer[0] = g->ring_layer[1] = -1;
     if (npin < g->n_layers) {

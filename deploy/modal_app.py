@@ -71,7 +71,7 @@ TRUNK_DIR = "/trunk"
 @app.function(
     image=image,
     gpu=GPU,
-    volumes={MODEL_DIR: model_vol},
+    volumes={MODEL_DIR: model_vol, TRUNK_DIR: trunk_vol},
     timeout=24 * 60 * 60,
     # Modal's largest host allocation beside one GPU. The 1 TiB arena retains cold
     # expert bytes for the heterogeneous fallback; local NVMe provides the one-time
@@ -96,20 +96,28 @@ def serve():
     import subprocess
     import time
 
-    # ---- localise the model to NVMe (one-time per container) ----
-    local_model = "/tmp/model"
-    model_dir = MODEL_DIR
-    if shutil.disk_usage("/tmp").free / 1e9 > 1_600:
+    # ---- localise ONLY what boot needs (one-time per container) ----
+    # Boot reads the 113 GB resident set; the other 1.45 TB is routed experts that
+    # stream on demand. Copying the whole 1.56 TB to then read 113 GB cost 20 minutes
+    # of every cold start. The packed trunk is 109 GB of exactly those dense layers
+    # in one file, so it is what gets copied; experts stay on the volume and land in
+    # the 820 GB host cache as they are fired.
+    local_trunk = "/tmp/trunk"
+    trunk_dir, model_dir = TRUNK_DIR, MODEL_DIR
+    if shutil.disk_usage("/tmp").free / 1e9 > 130:
         t0 = time.time()
-        os.makedirs(local_model, exist_ok=True)
+        os.makedirs(local_trunk, exist_ok=True)
         r = subprocess.run(
-            f"ls {MODEL_DIR} | xargs -P 16 -I{{}} cp -r {MODEL_DIR}/{{}} {local_model}/",
+            f"ls {TRUNK_DIR} | xargs -P 32 -I{{}} cp {TRUNK_DIR}/{{}} {local_trunk}/",
             shell=True)
         if r.returncode == 0:
-            model_dir = local_model
-            print(f"localised model to NVMe in {time.time()-t0:.0f}s", flush=True)
+            trunk_dir = local_trunk
+            gb = sum(os.path.getsize(os.path.join(local_trunk, f))
+                     for f in os.listdir(local_trunk)) / 1e9
+            print(f"localised {gb:.0f} GB packed trunk to NVMe in "
+                  f"{time.time()-t0:.0f}s", flush=True)
         else:
-            print("localise failed; serving from the volume (slow)", flush=True)
+            print("trunk localise failed; reading it from the volume", flush=True)
 
     cmd = [
         "/opt/k3/bin/k3-serve", model_dir,

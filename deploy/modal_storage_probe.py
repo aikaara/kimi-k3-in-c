@@ -50,8 +50,14 @@ def probe(gb: float = 12.0) -> str:
     env = dict(os.environ, OMP_NUM_THREADS="256")
 
     out.append("=== REAL CHECKPOINT (/model, 1.56 TB, cold reads only) ===")
-    out.append(subprocess.run(["/tmp/sp", "/model", str(gb)], env=env,
-                              capture_output=True, text=True).stdout)
+    print(out[-1], flush=True)
+    # STREAM each row as it lands - capture_output held everything until the sweep
+    # finished, which on a cold volume is many minutes of silence indistinguishable
+    # from a hang. The probe fflushes per row; tee keeps the text for the report
+    # while every line reaches the Modal logs the moment it prints.
+    subprocess.run(f"stdbuf -oL /tmp/sp /model {gb} 2>&1 | tee /tmp/sp_out.txt",
+                   shell=True, env=env)
+    out.append(open("/tmp/sp_out.txt").read())
 
     text = "\n".join(out)
     print(text)

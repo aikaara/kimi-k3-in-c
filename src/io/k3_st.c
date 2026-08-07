@@ -512,7 +512,20 @@ int k3_st_open(K3St *s, const char *dir)
         int j = (int)(h & (uint64_t)(nb - 1));
         while (s->bucket[j] >= 0) {
             if (!strcmp(s->t[s->bucket[j]].name, s->t[i].name)) {
-                fprintf(stderr, "k3_st: duplicate tensor name %s\n", s->t[i].name);
+                /* Report BOTH entries. "duplicate name" alone cannot distinguish a
+                 * checkpoint that really repeats a tensor from an index that mapped two
+                 * different tensors onto one string - and those need opposite fixes. */
+                const int p0 = s->bucket[j];
+                fprintf(stderr, "k3_st: duplicate tensor name %s\n"
+                        "  [%d] shard %d off %lld nbytes %lld noff %zu\n"
+                        "  [%d] shard %d off %lld nbytes %lld noff %zu\n",
+                        s->t[i].name,
+                        p0, s->t[p0].shard, (long long)s->t[p0].off,
+                        (long long)s->t[p0].nbytes,
+                        (size_t)(s->t[p0].name - s->strpool),
+                        i, s->t[i].shard, (long long)s->t[i].off,
+                        (long long)s->t[i].nbytes,
+                        (size_t)(s->t[i].name - s->strpool));
                 k3_st_close(s); return -1;
             }
             j = (j + 1) & (nb - 1);

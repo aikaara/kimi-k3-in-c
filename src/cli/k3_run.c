@@ -173,6 +173,12 @@ static double peak_rss_bytes(void)
 
 int main(int argc, char **argv)
 {
+    /* Unbuffered stdout. A crash during boot discards a block-buffered pipe, so a
+     * segfault in engine open printed NOTHING - not the banner, not the config line -
+     * and the failure was unlocatable from the logs. Boot output is a handful of lines
+     * and the throughput cost is nil. */
+    setvbuf(stdout, NULL, _IONBF, 0);
+
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { usage(stdout); return 0; }
         if (!strcmp(argv[i], "--version")) { printf("k3 %s\n", K3_VERSION); return 0; }

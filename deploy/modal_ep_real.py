@@ -76,6 +76,7 @@ def run(prompt: str = "The capital of France is", gen: int = 8,
                K3_GPU_HOST_REGISTER_GB="256",
                K3_GPU_PLACE_THREADS="256",
                K3_TRUNK_LOAD_THREADS="128",
+               K3_ST_SCAN_THREADS=os.environ.get("K3_ST_SCAN_THREADS", "64"),
                OMP_NUM_THREADS="64")
     cmd = ["./bin/k3", MODEL_DIR,
            "--trunk", trunk_dir, "--tok", MODEL_DIR,

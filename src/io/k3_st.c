@@ -426,6 +426,7 @@ int k3_st_open(K3St *s, const char *dir)
         for (int i = 0; i < nf; i++)
             ss[i].rc = scan_shard(&ss[i].st, &ss[i].b, i, files[i]);
 
+        fprintf(stderr, "st: scans done\n");
         int bad = -1;
         for (int i = 0; i < nf; i++) if (ss[i].rc < 0) { bad = i; break; }
         if (bad >= 0) {
@@ -449,6 +450,7 @@ int k3_st_open(K3St *s, const char *dir)
             free(ss); free(b.t); free(b.noff);
             k3_st_close(s); return -1;
         }
+        fprintf(stderr, "st: tot=%zu pool=%zu allocated\n", tot, pool);
         b.cap = tot; s->strcap = pool ? pool : 1;
         for (int i = 0; i < nf; i++) {
             for (size_t j = 0; j < ss[i].b.n; j++) {
@@ -463,6 +465,7 @@ int k3_st_open(K3St *s, const char *dir)
             free(ss[i].b.t); free(ss[i].b.noff); free(ss[i].st.strpool);
         }
         free(ss);
+        fprintf(stderr, "st: merged n=%zu strlen=%zu\n", b.n, s->strlen_);
     }
 
     /* Resolve names now that the pool has stopped moving. Storing char* during the scan

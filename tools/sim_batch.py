@@ -35,28 +35,43 @@ PCIE_GBS = 64.0            # measured class for gen5 x16
 DRAM_GBS = 435.9           # measured, 17.55 MB shuffled blocks (docs/data/b300-host-probe.txt)
 
 
-def positions(route_dir):
+def positions(route_dir, topk=16):
     """Route trace -> list of per-position sets of (layer, expert), grouped by prompt.
 
-    The router emits exactly topk entries per layer per position, in layer order, so
-    positions split on a fixed stride. Verified against the manifest rather than
-    assumed: a mismatch means the stride is wrong and every number below would be too."""
+    THE TRACE IS LAYER-MAJOR, NOT POSITION-MAJOR. k3_gpu_forward loops layers on the
+    outside and k3g_moe_layer loops the chunk's T positions inside, so a prefill of np
+    positions emits [L0: t0..t(np-1)][L1: t0..t(np-1)]... Reading it on a fixed
+    per-position stride would interleave layers across positions and silently corrupt
+    every union below. Decode steps run T=1, so those ARE contiguous 92*topk blocks.
+
+    Prompts here are 11-34 tokens against a 512-token chunk default, so prefill is one
+    chunk; a prompt longer than opts.chunk would need the same treatment per chunk."""
     raw = array.array("i")
     with open(os.path.join(route_dir, "expert_route.bin"), "rb") as f:
         raw.frombytes(f.read())
     pairs = [(raw[i], raw[i + 1]) for i in range(0, len(raw), 2)]
-    per_pos = N_MOE * 16
     man = json.load(open(os.path.join(route_dir, "trace_manifest.json")))
 
     out, o = [], 0
     for p in man["prompts"]:
-        npos = p["prompt_ids"] + p["gen"]
-        take = npos * per_pos
-        seg = pairs[o:o + take]
-        o += take
-        out.append([set(seg[i * per_pos:(i + 1) * per_pos])
-                    for i in range(len(seg) // per_pos)])
-    return out, len(pairs)
+        np_, gen = p["prompt_ids"], p["gen"]
+        pos = [set() for _ in range(np_ + gen)]
+
+        # prefill: one chunk, layer-major over np_ positions
+        for l in range(N_MOE):
+            for t in range(np_):
+                base = o + (l * np_ + t) * topk
+                pos[t].update(pairs[base:base + topk])
+        o += N_MOE * np_ * topk
+
+        # decode: T=1, so each step is a contiguous 92*topk block
+        for gstep in range(gen):
+            blk = pairs[o:o + N_MOE * topk]
+            pos[np_ + gstep].update(blk)
+            o += N_MOE * topk
+
+        out.append(pos)
+    return out, len(pairs), o
 
 
 def report(label, unions, B, resident):
@@ -80,12 +95,20 @@ def main():
     ap.add_argument("--resident-gb", type=float, default=163.6)
     a = ap.parse_args()
 
-    prompts, npairs = positions(a.route_dir)
+    prompts, npairs, consumed = positions(a.route_dir)
     total_pos = sum(len(p) for p in prompts)
     print(f"{npairs} routed draws, {total_pos} positions, {len(prompts)} prompts")
     exp = total_pos * N_MOE * 16
-    print(f"expected {exp} draws for {total_pos} positions "
-          f"({'OK' if exp == npairs else 'MISMATCH - stride is wrong'})\n")
+    ok = (exp == npairs == consumed)
+    print(f"expected {exp} draws, consumed {consumed} "
+          f"({'OK' if ok else 'MISMATCH - layout assumption is wrong, numbers below are void'})")
+    # A position that did not receive exactly 92 distinct layers means the layer-major
+    # unpacking slipped; catching it here beats publishing a plausible wrong union.
+    bad = sum(1 for p in prompts for s in p if len(set(l for l, _ in s)) != N_MOE)
+    print(f"positions with != {N_MOE} distinct layers: {bad} "
+          f"({'OK' if bad == 0 else 'LAYOUT BUG'})\n")
+    if not ok or bad:
+        return 1
 
     # Residency = the most frequently routed experts, which is the best a static hot set
     # can do and an upper bound on what LRU achieves online.

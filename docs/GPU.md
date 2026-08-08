@@ -6,8 +6,8 @@ NVIDIA GPU. A plain `make` stays CPU-only.
 - `make gpu`: CUDA 12, sm_80 (A100) and sm_89 (L40/L40S).
 - `make gpu-b300`: CUDA 13.1, native sm_103 (B300).
 - Run: `k3 <model> --gpu 0 --vram-gb X` or `k3-serve <model> --gpu 0`.
-- Numeric gate: `tools/gpu_conform.sh`; Modal B300 wrapper:
-  `uv run modal run deploy/modal_b300_conform.py`.
+- Numeric gate: `tools/gpu_conform.sh`; Modal wrapper:
+  `K3_GPU=B300 uv run modal run deploy/modal_conform.py`.
 
 ## One-B300 layout
 
@@ -45,12 +45,13 @@ limits. `K3_GPU_HOST_REGISTER_GB` controls the registration ceiling (64 GB defau
 
 ## Modal shape actually tested
 
-`deploy/modal_b300_probe.py` successfully provisioned exactly one B300 beside Modal's
+A host-bandwidth probe (since removed from `deploy/`; results kept below)
+successfully provisioned exactly one B300 beside Modal's
 maximum 64-CPU, 1 TiB host allocation. A 128 GiB read-only streaming reduction
 sustained 387.7–401.3 GB/s. Raw output is
 [`data/modal-b300-host-bandwidth.txt`](data/modal-b300-host-bandwidth.txt).
 
-`deploy/modal_b300_conform.py` compiled native sm_103 and ran the same tiny checkpoint
+The conformance gate compiled native sm_103 and ran the same tiny checkpoint
 through CPU and GPU. Both normal LRU and a 24-hot/24-transient profile produced the
 same greedy token; maximum relative logit difference was 2.249e-4 against a 1e-2 bar.
 This validates execution and cache-policy exactness, not full-model speed.

@@ -1,65 +1,37 @@
-# Cold-start ceiling: how fast can 1.56 TB reach the container?
-# benchmarks/storage_probe.c. Placement measured 0.89 GB/s;
-# a 30 s cold start needs 52 GB/s.
+# Modal volume COLD-read ceiling, real 1.56 TB checkpoint, benchmarks/storage_probe.c
+#
+# SUPERSEDES the earlier table in this file, which re-read one warm 8 GB twelve
+# times and reported up to 75.8 GB/s. That number was a cache artefact: every
+# genuinely cold bulk read the engine performed (108.8 GB trunk, 1,330 GB of
+# experts) landed at 0.9-4.5 GB/s. This version reads every block exactly once
+# (monotonic cursor over 88,933 x 17.55 MB blocks; ranges printed per row).
+#
+# /model: 97 shards, 88933 blocks of 17.55 MB (1561 GB total)
+# All rows O_DIRECT. BOOT LOAD = 1,439 GB (trunk + placed experts) at that rate.
 
-=== mounts ===
-Filesystem      Size  Used Avail Use% Mounted on
-none            382G     0  382G   0% /__modal/volumes
-none            382G     0  382G   0% /__modal/volumes
-none            8.0E  4.5M  8.0E   1% /
+THREADS  FD          GB/s   FILES   BLOCKS       BOOT LOAD
+1        per read    1.65   2       0-682        873 s
+1        shared      1.66   2       683-1365     866 s
+16       per read    2.54   1       1366-2048    567 s   <- peak
+16       shared      2.44   2       2049-2731    590 s
+64       per read    2.19   2       2732-3414    657 s
+64       shared      1.75   2       3415-4097    823 s
+128      per read    1.96   1       4098-4780    735 s
+128      shared      1.17   2       4781-5463    1228 s
+256      per read    0.92   2       5464-6146    1563 s
+256      shared      1.31   1       6147-6829    1099 s
 
-=== NETWORK VOLUME (/model) ===
-/model: 97 shards
-target for a 30 s cold start: 1560 GB / 30 s = 52.0 GB/s
-
-THREADS  CHUNK      O_DIRECT       GB/s      FULL LOAD
----------------------------------------------------------
-1        17.55 MB   no             0.17        9433 s
-1        17.55 MB   yes            1.96         798 s
-8        17.55 MB   no            15.59         100 s
-8        17.55 MB   yes           18.47          84 s
-32       17.55 MB   no            15.20         103 s
-32       17.55 MB   yes           37.91          41 s
-64       17.55 MB   no            14.81         105 s
-64       17.55 MB   yes           53.58          29 s
-128      17.55 MB   no             9.20         170 s
-128      17.55 MB   yes           62.58          25 s
-256      17.55 MB   no             7.02         222 s
-256      17.55 MB   yes           75.82          21 s
-
-block-size sweep at 128 threads, O_DIRECT:
-       1 MB :     0.25 GB/s  ->  6307 s full load
-       4 MB :     1.00 GB/s  ->  1557 s full load
-      16 MB :    36.76 GB/s  ->    42 s full load
-      64 MB :     0.64 GB/s  ->  2453 s full load
-     256 MB :     0.73 GB/s  ->  2149 s full load
-
-=== copying 6 shards to local NVMe ===
-81G	/tmp/nvme
-
-=== LOCAL NVMe (/tmp/nvme) ===
-/tmp/nvme: 6 shards
-target for a 30 s cold start: 1560 GB / 30 s = 52.0 GB/s
-
-THREADS  CHUNK      O_DIRECT       GB/s      FULL LOAD
----------------------------------------------------------
-1        17.55 MB   no             2.85         548 s
-1        17.55 MB   yes            3.65         428 s
-8        17.55 MB   no            39.38          40 s
-8        17.55 MB   yes           48.18          32 s
-32       17.55 MB   no            30.50          51 s
-32       17.55 MB   yes           55.16          28 s
-64       17.55 MB   no            29.04          54 s
-64       17.55 MB   yes           85.58          18 s
-128      17.55 MB   no            26.13          60 s
-128      17.55 MB   yes          112.94          14 s
-256      17.55 MB   no            10.04         155 s
-256      17.55 MB   yes          130.86          12 s
-
-block-size sweep at 128 threads, O_DIRECT:
-       1 MB :    44.86 GB/s  ->    35 s full load
-       4 MB :    36.54 GB/s  ->    43 s full load
-      16 MB :    99.52 GB/s  ->    16 s full load
-      64 MB :     1.92 GB/s  ->   811 s full load
-     256 MB :     3.61 GB/s  ->   432 s full load
-
+# CONCLUSIONS
+#  - Cold ceiling is ~2.5 GB/s per process, peaking at 16 threads; more
+#    concurrency DEGRADES it (256 threads is worse than 1). Descriptor
+#    strategy is irrelevant.
+#  - The engine's real placement measured 4.5 GB/s while spanning all 97 files
+#    at once (rows here touch 1-2), so spreading across FILES buys a little
+#    that threads do not. The per-process table was cut short when the
+#    multi-GPU effort was dropped; header printed, no rows.
+#  - At 2.5-4.5 GB/s, the 1,439 GB full-residency boot load takes 5-10 min.
+#    A 45 s cold start by loading is unreachable on this volume; the viable
+#    designs are trunk-only boot with background placement, or snapshots.
+#  - Decode-time expert streaming (what a single B300 does after boot) is a
+#    different regime: 17.55 MB misses against a warm host cache, measured
+#    ~1.5 GB/s mid-run.
